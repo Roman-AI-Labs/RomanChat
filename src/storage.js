@@ -15,6 +15,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   maxTokens: 1024,
   numCtx: 4096,
   stream: true,
+  toolsEnabled: true,
   presetId: null,
 });
 
@@ -127,6 +128,8 @@ export function normalizeSettings(raw, fallback = DEFAULT_SETTINGS) {
     maxTokens: Math.round(clampNumber(source.maxTokens, 1, 131072, base.maxTokens ?? 1024)),
     numCtx: Math.round(clampNumber(source.numCtx, 256, 131072, base.numCtx ?? 4096)),
     stream: typeof source.stream === 'boolean' ? source.stream : Boolean(base.stream ?? true),
+    toolsEnabled:
+      typeof source.toolsEnabled === 'boolean' ? source.toolsEnabled : base.toolsEnabled !== false,
     presetId:
       typeof source.presetId === 'string' && source.presetId.trim()
         ? source.presetId.trim()
@@ -186,6 +189,64 @@ function normalizeTelemetry(raw) {
   return out;
 }
 
+const IMAGE_DATA_URL_RE = /^data:image\/(png|jpe?g|webp|gif|svg\+xml);base64,[A-Za-z0-9+/=\s]+$/i;
+const MAX_IMAGE_DATA_URL_LENGTH = 12_000_000;
+
+function normalizeImage(raw, { allowRemote = false } = {}) {
+  if (!isPlainObject(raw)) return null;
+  let dataUrl = '';
+  if (typeof raw.dataUrl === 'string') {
+    const trimmed = raw.dataUrl.trim();
+    if (IMAGE_DATA_URL_RE.test(trimmed) && trimmed.length <= MAX_IMAGE_DATA_URL_LENGTH) {
+      dataUrl = trimmed.replace(/\s+/g, '');
+    }
+  }
+  let url = '';
+  if (!dataUrl && allowRemote && typeof raw.url === 'string') {
+    const trimmed = raw.url.trim();
+    if (/^https:\/\/[^\s]+$/i.test(trimmed) && trimmed.length <= 2048) url = trimmed;
+  }
+  if (!dataUrl && !url) return null;
+  const mimeMatch = dataUrl.match(/^data:(image\/[a-z0-9.+-]+);base64,/i);
+  const width = finiteNumber(raw.width);
+  const height = finiteNumber(raw.height);
+  const size = finiteNumber(raw.size);
+  const image = {
+    id: safeId(raw.id, 'img'),
+    ...(dataUrl ? { dataUrl } : { url }),
+    name: String(raw.name || raw.alt || raw.prompt || 'image').slice(0, 120),
+    alt: String(raw.alt || raw.prompt || raw.name || 'Image').slice(0, 300),
+    width: width && width > 0 ? Math.round(width) : null,
+    height: height && height > 0 ? Math.round(height) : null,
+    size: size && size > 0 ? Math.round(size) : null,
+    mimeType: mimeMatch ? mimeMatch[1] : String(raw.mimeType || 'image/*').slice(0, 60),
+    local: Boolean(raw.local),
+  };
+  if (typeof raw.prompt === 'string' && raw.prompt.trim()) image.prompt = raw.prompt.trim().slice(0, 500);
+  if (typeof raw.provider === 'string' && raw.provider.trim()) image.provider = raw.provider.trim().slice(0, 80);
+  if (typeof raw.model === 'string' && raw.model.trim()) image.model = raw.model.trim().slice(0, 120);
+  return image;
+}
+
+function normalizeToolTraceEntry(raw) {
+  if (!isPlainObject(raw)) return null;
+  const status = raw.status === 'running' ? 'running' : raw.status === 'error' || raw.ok === false ? 'error' : 'done';
+  const duration = finiteNumber(raw.durationMs);
+  const round = finiteNumber(raw.round);
+  return {
+    id: safeId(raw.id, 'tool'),
+    name: String(raw.name || 'tool').slice(0, 60),
+    args: isPlainObject(raw.args) ? raw.args : {},
+    status,
+    ok: status !== 'error',
+    summary: String(raw.summary || '').slice(0, 500),
+    text: typeof raw.text === 'string' ? raw.text.slice(0, 6000) : '',
+    durationMs: duration != null ? Math.max(0, Math.round(duration)) : null,
+    round: round != null ? Math.round(round) : null,
+    imageId: typeof raw.imageId === 'string' ? raw.imageId : null,
+  };
+}
+
 function normalizeMessage(raw, { index = 0, chatNow = Date.now() } = {}) {
   if (!isPlainObject(raw)) return null;
   const role = raw.role === 'assistant' ? 'assistant' : raw.role === 'user' ? 'user' : null;
@@ -196,6 +257,12 @@ function normalizeMessage(raw, { index = 0, chatNow = Date.now() } = {}) {
     content: typeof raw.content === 'string' ? raw.content : String(raw.content ?? ''),
     createdAt: timestamp(raw.createdAt, chatNow + index),
   };
+  if (role === 'user') {
+    const images = Array.isArray(raw.images)
+      ? raw.images.map((image) => normalizeImage(image, { allowRemote: false })).filter(Boolean).slice(0, 4)
+      : [];
+    if (images.length) message.images = images;
+  }
   if (role === 'assistant') {
     message.reasoning = typeof raw.reasoning === 'string' ? raw.reasoning : '';
     message.endpointId = typeof raw.endpointId === 'string' ? raw.endpointId : null;
@@ -204,6 +271,14 @@ function normalizeMessage(raw, { index = 0, chatNow = Date.now() } = {}) {
     message.modelId = typeof raw.modelId === 'string' ? raw.modelId : '';
     message.telemetry = normalizeTelemetry(raw.telemetry);
     message.error = normalizeDiagnostic(raw.error);
+    const images = Array.isArray(raw.images)
+      ? raw.images.map((image) => normalizeImage(image, { allowRemote: true })).filter(Boolean).slice(0, 8)
+      : [];
+    if (images.length) message.images = images;
+    const tools = Array.isArray(raw.tools)
+      ? raw.tools.map((entry) => normalizeToolTraceEntry(entry)).filter(Boolean).slice(0, 16)
+      : [];
+    if (tools.length) message.tools = tools;
     let status = ['complete', 'stopped', 'error', 'streaming', 'pending'].includes(raw.status)
       ? raw.status
       : raw.error
@@ -219,6 +294,13 @@ function normalizeMessage(raw, { index = 0, chatNow = Date.now() } = {}) {
         detail: '',
         actions: ['Retry to regenerate the response.'],
       };
+      if (message.tools) {
+        message.tools = message.tools.map((entry) =>
+          entry.status === 'running'
+            ? { ...entry, status: 'error', ok: false, summary: 'Interrupted when the page closed.' }
+            : entry,
+        );
+      }
     }
     message.status = status;
   }
@@ -612,7 +694,7 @@ export function chatToMarkdown(chat) {
   if (chat.pinned) lines.push('- Pinned: yes');
   if (chat.archived) lines.push('- Archived: yes');
   lines.push(
-    `- Settings: temperature ${settings.temperature} · top_p ${settings.topP} · max_tokens ${settings.maxTokens} · num_ctx ${settings.numCtx} · stream ${settings.stream ? 'on' : 'off'}`,
+    `- Settings: temperature ${settings.temperature} · top_p ${settings.topP} · max_tokens ${settings.maxTokens} · num_ctx ${settings.numCtx} · stream ${settings.stream ? 'on' : 'off'} · tools ${settings.toolsEnabled ? 'on' : 'off'}`,
   );
   lines.push('', '---', '');
 
@@ -620,7 +702,12 @@ export function chatToMarkdown(chat) {
   for (const message of messages) {
     if (!isPlainObject(message)) continue;
     if (message.role === 'user') {
-      lines.push('## You', '', String(message.content ?? ''), '');
+      lines.push('## You', '');
+      const images = Array.isArray(message.images) ? message.images : [];
+      for (const image of images) {
+        lines.push(`*[Attached image: ${String(image.name || image.alt || 'image').replace(/\s+/g, ' ').trim()} — image data omitted from Markdown export]*`, '');
+      }
+      lines.push(String(message.content ?? ''), '');
       continue;
     }
     if (message.role !== 'assistant') continue;
@@ -632,10 +719,26 @@ export function chatToMarkdown(chat) {
     if (reasoning) {
       lines.push('<details>', '<summary>Thinking</summary>', '', reasoning, '', '</details>', '');
     }
+    const tools = Array.isArray(message.tools) ? message.tools : [];
+    if (tools.length) {
+      lines.push('**Tools used:**', '');
+      for (const tool of tools) {
+        lines.push(
+          `- \`${String(tool.name || 'tool')}\` — ${tool.ok === false || tool.status === 'error' ? 'error' : 'ok'}${tool.summary ? `: ${String(tool.summary).replace(/\s+/g, ' ').trim()}` : ''}`,
+        );
+      }
+      lines.push('');
+    }
     const content = String(message.content ?? '').trimEnd();
     if (content) lines.push(content, '');
     if (message.error && isPlainObject(message.error)) {
       lines.push(`> **${String(message.error.title || 'Error')}:** ${String(message.error.message || '')}`, '');
+    }
+    const images = Array.isArray(message.images) ? message.images : [];
+    for (const image of images) {
+      const alt = String(image.alt || image.prompt || 'Generated image').replace(/\s+/g, ' ').trim();
+      if (image.url) lines.push(`![${alt}](${image.url})`, '');
+      else lines.push(`*[Generated image: ${alt} — image data omitted from Markdown export]*`, '');
     }
     const telemetry = formatTelemetryMarkdown(message.telemetry);
     if (telemetry) lines.push(telemetry, '');
@@ -666,7 +769,7 @@ export function parseChatMarkdown(markdown, { filename = 'Imported chat' } = {})
     const folderMatch = /^-\s+Folder:\s*(.+?)\s*$/.exec(line);
     if (folderMatch) folder = folderMatch[1].trim().slice(0, 80);
     const settingsMatch =
-      /^-\s+Settings:\s*temperature\s+([\d.]+)\s*·\s*top_p\s+([\d.]+)\s*·\s*max_tokens\s+(\d+)\s*·\s*num_ctx\s+(\d+)\s*·\s*stream\s+(on|off)/i.exec(
+      /^-\s+Settings:\s*temperature\s+([\d.]+)\s*·\s*top_p\s+([\d.]+)\s*·\s*max_tokens\s+(\d+)\s*·\s*num_ctx\s+(\d+)\s*·\s*stream\s+(on|off)(?:\s*·\s*tools\s+(on|off))?/i.exec(
         line,
       );
     if (settingsMatch) {
@@ -675,6 +778,7 @@ export function parseChatMarkdown(markdown, { filename = 'Imported chat' } = {})
       settings.maxTokens = Math.round(clampNumber(settingsMatch[3], 1, 131072, 1024));
       settings.numCtx = Math.round(clampNumber(settingsMatch[4], 256, 131072, 4096));
       settings.stream = settingsMatch[5].toLowerCase() === 'on';
+      if (settingsMatch[6]) settings.toolsEnabled = settingsMatch[6].toLowerCase() === 'on';
     }
   }
 

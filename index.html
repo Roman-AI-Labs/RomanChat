@@ -7,7 +7,7 @@
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#0e0f11">
   <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src http: https:; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https:; font-src 'self'; connect-src http: https:; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-src 'none'">
   <title>RomanChat — Multi-endpoint AI chat</title>
   <link rel="icon" href="./favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="./styles.css">
@@ -173,25 +173,25 @@
             </div>
             <p class="eyebrow">Multi-endpoint AI workspace</p>
             <h2 id="welcome-title" class="welcome-title">Salve. What shall we <em>explore</em>?</h2>
-            <p class="welcome-copy">One calm workspace for Ollama, OpenAI-compatible gateways, and custom endpoints — with your conversations and settings kept in your browser.</p>
+            <p class="welcome-copy">One calm workspace for Ollama, OpenAI-compatible gateways, and custom endpoints — with browser-side tools, image sharing, image generation, and your conversations kept in your browser.</p>
 
             <div id="welcome-status" class="welcome-status"></div>
             <div id="welcome-alert" class="welcome-alert" hidden></div>
 
             <div id="suggestions" class="suggestions" aria-label="Prompt suggestions">
               <button type="button" class="suggestion-card" data-suggestion="0">
-                <span class="suggestion-icon" aria-hidden="true"><span data-icon="code"></span></span>
+                <span class="suggestion-icon" aria-hidden="true"><span data-icon="cloud-sun"></span></span>
                 <span class="suggestion-body">
-                  <span class="suggestion-title">Build a debounce helper</span>
-                  <span class="suggestion-desc">Write a JavaScript utility with a clear explanation.</span>
+                  <span class="suggestion-title">Check today’s weather</span>
+                  <span class="suggestion-desc">Ask for current conditions and a 3-day forecast anywhere.</span>
                 </span>
                 <span class="suggestion-arrow" aria-hidden="true"><span data-icon="arrow-up"></span></span>
               </button>
               <button type="button" class="suggestion-card" data-suggestion="1">
-                <span class="suggestion-icon" aria-hidden="true"><span data-icon="book-open"></span></span>
+                <span class="suggestion-icon" aria-hidden="true"><span data-icon="image"></span></span>
                 <span class="suggestion-body">
-                  <span class="suggestion-title">Explain a concept simply</span>
-                  <span class="suggestion-desc">Break down HTTP streaming with an analogy and examples.</span>
+                  <span class="suggestion-title">Generate an image</span>
+                  <span class="suggestion-desc">Describe a scene and let RomanChat illustrate it.</span>
                 </span>
                 <span class="suggestion-arrow" aria-hidden="true"><span data-icon="arrow-up"></span></span>
               </button>
@@ -204,10 +204,10 @@
                 <span class="suggestion-arrow" aria-hidden="true"><span data-icon="arrow-up"></span></span>
               </button>
               <button type="button" class="suggestion-card" data-suggestion="3">
-                <span class="suggestion-icon" aria-hidden="true"><span data-icon="file-text"></span></span>
+                <span class="suggestion-icon" aria-hidden="true"><span data-icon="globe"></span></span>
                 <span class="suggestion-body">
-                  <span class="suggestion-title">Draft a project update</span>
-                  <span class="suggestion-desc">Turn rough notes into a crisp, skimmable update.</span>
+                  <span class="suggestion-title">Search the web</span>
+                  <span class="suggestion-desc">Look up a topic and read what the sources say.</span>
                 </span>
                 <span class="suggestion-arrow" aria-hidden="true"><span data-icon="arrow-up"></span></span>
               </button>
@@ -217,6 +217,8 @@
               <button type="button" class="link-btn" id="welcome-add-endpoint">Add an endpoint</button>
               <span aria-hidden="true">·</span>
               <button type="button" class="link-btn" id="welcome-open-models">Browse models</button>
+              <span aria-hidden="true">·</span>
+              <button type="button" class="link-btn" id="welcome-tools">Tools &amp; images</button>
               <span aria-hidden="true">·</span>
               <button type="button" class="link-btn" id="welcome-shortcuts">Keyboard shortcuts</button>
             </p>
@@ -233,8 +235,13 @@
           <form id="composer-form" class="composer" autocomplete="off" novalidate>
             <label for="composer-input" class="sr-only">Message RomanChat</label>
             <textarea id="composer-input" name="message" rows="1" placeholder="Message RomanChat…" enterkeyhint="send" spellcheck="true"></textarea>
+            <div id="composer-attachments" class="composer-attachments" hidden></div>
+            <input type="file" id="image-file-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
             <div class="composer-bar">
               <div class="composer-meta">
+                <button type="button" id="attach-image-btn" class="composer-tool-btn" aria-label="Attach images" title="Attach images (or paste / drop)">
+                  <span data-icon="paperclip" aria-hidden="true"></span>
+                </button>
                 <button type="button" id="composer-model-btn" class="composer-model" title="Change model">
                   <span class="model-chip-dot" aria-hidden="true"></span>
                   <span id="composer-model-text">Choose model</span>
@@ -279,6 +286,9 @@
         </button>
         <button type="button" class="drawer-tab" role="tab" id="tab-presets" aria-controls="panel-presets" aria-selected="false" tabindex="-1" data-tab="presets">
           Presets <span class="tab-count" id="tab-count-presets">0</span>
+        </button>
+        <button type="button" class="drawer-tab" role="tab" id="tab-tools" aria-controls="panel-tools" aria-selected="false" tabindex="-1" data-tab="tools">
+          Tools
         </button>
       </div>
 
@@ -421,6 +431,117 @@
             </button>
           </div>
           <div id="presets-list" class="presets-list"></div>
+        </section>
+
+        <!-- Tools & image generation -->
+        <section id="panel-tools" class="drawer-panel" role="tabpanel" aria-labelledby="tab-tools" tabindex="0" hidden>
+          <div class="panel-head">
+            <div>
+              <h3 class="panel-title">Tools &amp; image generation</h3>
+              <p class="panel-sub">Let models call browser-side helpers during a reply. Weather, search, and page reading use public CORS-friendly services — no extra API keys needed.</p>
+            </div>
+          </div>
+
+          <label class="check-row tool-master-row" for="tools-chat-enabled">
+            <input type="checkbox" id="tools-chat-enabled" checked>
+            <span>
+              <span class="check-row-title">Enable tools for this chat</span>
+              <span class="check-row-desc">When off, no tool definitions are sent with requests. Applies to the current chat, or to new chats when no chat is open.</span>
+            </span>
+          </label>
+
+          <div class="tool-settings-grid">
+            <label class="tool-toggle" for="tool-weather-enabled">
+              <input type="checkbox" id="tool-weather-enabled" checked>
+              <span class="tool-toggle-icon" aria-hidden="true"><span data-icon="cloud-sun"></span></span>
+              <span class="tool-toggle-body">
+                <strong>Weather</strong>
+                <span>Open-Meteo current conditions and a 3-day forecast.</span>
+              </span>
+            </label>
+            <label class="tool-toggle" for="tool-search-enabled">
+              <input type="checkbox" id="tool-search-enabled" checked>
+              <span class="tool-toggle-icon" aria-hidden="true"><span data-icon="globe"></span></span>
+              <span class="tool-toggle-body">
+                <strong>Web search</strong>
+                <span>DuckDuckGo Instant Answer + Wikipedia, or SearXNG.</span>
+              </span>
+            </label>
+            <label class="tool-toggle" for="tool-browse-enabled">
+              <input type="checkbox" id="tool-browse-enabled" checked>
+              <span class="tool-toggle-icon" aria-hidden="true"><span data-icon="book-open"></span></span>
+              <span class="tool-toggle-body">
+                <strong>Read web pages</strong>
+                <span>Fetch a public URL and return readable text.</span>
+              </span>
+            </label>
+            <label class="tool-toggle" for="tool-image-enabled">
+              <input type="checkbox" id="tool-image-enabled" checked>
+              <span class="tool-toggle-icon" aria-hidden="true"><span data-icon="image"></span></span>
+              <span class="tool-toggle-body">
+                <strong>Image generation</strong>
+                <span>Local illustration generator or your image endpoint.</span>
+              </span>
+            </label>
+          </div>
+
+          <div class="form-field">
+            <label class="form-label" for="tools-search-provider">Search provider</label>
+            <select id="tools-search-provider" class="select">
+              <option value="builtin">Built-in (DuckDuckGo + Wikipedia)</option>
+              <option value="searxng">SearXNG instance (JSON API)</option>
+            </select>
+            <div class="form-field tool-nested-field" id="tools-searxng-field" hidden>
+              <label class="form-label" for="tools-searxng-url">SearXNG base URL</label>
+              <input id="tools-searxng-url" class="input" type="url" placeholder="https://searx.example.com" autocomplete="off" spellcheck="false">
+              <p class="field-hint">Your SearXNG instance must allow JSON output and CORS from this origin.</p>
+            </div>
+          </div>
+
+          <div class="form-field">
+            <label class="form-label" for="tools-reader-proxy">Reader proxy for page reading <span class="field-tag">optional</span></label>
+            <input id="tools-reader-proxy" class="input" type="url" placeholder="https://r.jina.ai/" autocomplete="off" spellcheck="false">
+            <p class="field-hint">Direct fetch is tried first. When a site blocks browser CORS, <code>fetch_url</code> falls back to this reader prefix (default <code>https://r.jina.ai/</code>). Leave empty for direct fetch only. Pages fetched this way pass through that third-party service.</p>
+          </div>
+
+          <div class="tool-subsection">
+            <h4 class="mini-title">Image generation</h4>
+            <p class="field-hint">Used by the <code>generate_image</code> tool and the quick generator below. “Auto” uses the chat endpoint with your image model when it is OpenAI-compatible; otherwise it falls back to the built-in local SVG illustrator.</p>
+            <div class="form-row">
+              <div class="form-field">
+                <label class="form-label" for="tools-image-endpoint">Image endpoint</label>
+                <select id="tools-image-endpoint" class="select"></select>
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="tools-image-model">Image model</label>
+                <input id="tools-image-model" class="input" type="text" placeholder="dall-e-3 / FLUX…" autocomplete="off" spellcheck="false">
+              </div>
+            </div>
+            <p class="field-hint" id="tools-image-hint"></p>
+          </div>
+
+          <form id="quick-image-form" class="quick-image-form" novalidate>
+            <h4 class="mini-title">Quick image generator</h4>
+            <p class="field-hint">Create an image directly, without depending on the chat model’s tool support.</p>
+            <div class="quick-image-row">
+              <label for="quick-image-prompt" class="sr-only">Image prompt</label>
+              <input id="quick-image-prompt" class="input" type="text" maxlength="400" placeholder="e.g. A Roman temple at sunset, cinematic" autocomplete="off">
+              <label for="quick-image-aspect" class="sr-only">Image aspect</label>
+              <select id="quick-image-aspect" class="select quick-image-aspect">
+                <option value="square">Square</option>
+                <option value="landscape">Landscape</option>
+                <option value="portrait">Portrait</option>
+              </select>
+              <button type="submit" id="quick-image-btn" class="btn btn-primary btn-sm">
+                <span data-icon="image" aria-hidden="true"></span><span>Generate</span>
+              </button>
+            </div>
+          </form>
+
+          <div class="callout">
+            <span data-icon="info" aria-hidden="true"></span>
+            <div>Tool results are sent back to the selected model as tool output. Weather, search, and page requests go from your browser to the service; image prompts go to your chosen image endpoint, or stay local with the built-in illustrator.</div>
+          </div>
         </section>
       </div>
 

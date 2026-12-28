@@ -20,9 +20,16 @@ import {
   extractNonStreamResult,
   diagnoseError,
   estimateTokens,
+  ProviderError,
 } from './providers.js';
 import { readChatStream, createTokenBatcher, StreamError } from './stream.js';
 import { escapeHtml, renderMarkdown, renderReasoning } from './render.js';
+import {
+  TOOL_LABELS,
+  executeTool,
+  getToolSchemas,
+  normalizeToolSettings,
+} from './tools.js';
 import {
   initStorage,
   createMemoryBackend,
@@ -49,11 +56,15 @@ const CONNECT_TIMEOUT_MS = DEFAULT_TIMEOUT_MS;
 const FALLBACK_MODEL = 'atlas-8b';
 
 const SUGGESTIONS = [
-  'Write a clean JavaScript debounce helper with a short explanation and usage example.',
-  'Explain how HTTP streaming works using a simple analogy and a few concrete examples.',
+  "What's the weather in Rome? Include current conditions and a 3-day forecast.",
+  'Generate a landscape image of a Roman temple at sunset.',
   'Compare REST vs GraphQL with a trade-off table and a practical recommendation.',
-  'Draft a short, crisp project update for stakeholders covering progress, risks, and next steps.',
+  'Search the web for the history of the Roman aqueducts.',
 ];
+
+const MAX_AGENT_ROUNDS = 6;
+const MAX_IMAGES_PER_MESSAGE = 4;
+const MAX_IMAGE_FILE_BYTES = 10 * 1024 * 1024;
 
 const ICONS = {
   panel: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
@@ -104,6 +115,11 @@ const ICONS = {
   temple: '<path d="M3 8.5 12 3l9 5.5"/><path d="M5 8.5h14"/><path d="M6.5 11.5v6M10.2 11.5v6M13.8 11.5v6M17.5 11.5v6"/><path d="M4.5 20.5h15M3 22.5h18"/>',
   'check-square': '<rect x="3" y="3" width="18" height="18" rx="3"/><path d="m8 12 3 3 5-6"/>',
   help: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4.2 1.8c-.9.7-1.7 1.2-1.7 2.7M12 17h.01"/>',
+  image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/>',
+  paperclip: '<path d="m21.4 11.1-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/>',
+  wrench: '<path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.1-2.1z"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
+  'cloud-sun': '<path d="M12 2v2M4.9 4.9l1.4 1.4M2 12h2M19 12h1"/><path d="M8 12a4 4 0 0 1 7.5-2"/><path d="M17 18H7a3 3 0 1 1 .7-5.9A5 5 0 0 1 17 14a2 2 0 0 1 0 4z"/>',
 };
 
 /* -------------------------------------------------------------------------- */
@@ -121,6 +137,7 @@ const state = {
   models: new Map(),
   probeSeq: new Map(),
   streaming: null,
+  pendingImages: [],
   modal: null,
   stickToBottom: true,
   modelSearch: '',
@@ -143,6 +160,7 @@ const state = {
     seeded: false,
     chatFilter: 'all',
     manualEndpointId: null,
+    tools: { ...normalizeToolSettings({}) },
   },
 };
 
@@ -187,12 +205,16 @@ function cacheEls() {
     welcomeAlert: byId('welcome-alert'),
     welcomeAddEndpoint: byId('welcome-add-endpoint'),
     welcomeOpenModels: byId('welcome-open-models'),
+    welcomeTools: byId('welcome-tools'),
     welcomeShortcuts: byId('welcome-shortcuts'),
     suggestions: byId('suggestions'),
     messages: byId('messages'),
     jumpLatest: byId('jump-latest'),
     composerForm: byId('composer-form'),
     composerInput: byId('composer-input'),
+    composerAttachments: byId('composer-attachments'),
+    imageFileInput: byId('image-file-input'),
+    attachImageBtn: byId('attach-image-btn'),
     composerModelBtn: byId('composer-model-btn'),
     composerModelText: byId('composer-model-text'),
     composerHint: byId('composer-hint'),
@@ -205,10 +227,12 @@ function cacheEls() {
     tabModels: byId('tab-models'),
     tabParameters: byId('tab-parameters'),
     tabPresets: byId('tab-presets'),
+    tabTools: byId('tab-tools'),
     panelEndpoints: byId('panel-endpoints'),
     panelModels: byId('panel-models'),
     panelParameters: byId('panel-parameters'),
     panelPresets: byId('panel-presets'),
+    panelTools: byId('panel-tools'),
     tabCountEndpoints: byId('tab-count-endpoints'),
     tabCountModels: byId('tab-count-models'),
     tabCountPresets: byId('tab-count-presets'),
@@ -237,6 +261,22 @@ function cacheEls() {
     paramsResetBtn: byId('params-reset-btn'),
     addPresetBtn: byId('add-preset-btn'),
     presetsList: byId('presets-list'),
+    toolsChatEnabled: byId('tools-chat-enabled'),
+    toolWeatherEnabled: byId('tool-weather-enabled'),
+    toolSearchEnabled: byId('tool-search-enabled'),
+    toolBrowseEnabled: byId('tool-browse-enabled'),
+    toolImageEnabled: byId('tool-image-enabled'),
+    toolsSearchProvider: byId('tools-search-provider'),
+    toolsSearxngField: byId('tools-searxng-field'),
+    toolsSearxngUrl: byId('tools-searxng-url'),
+    toolsReaderProxy: byId('tools-reader-proxy'),
+    toolsImageEndpoint: byId('tools-image-endpoint'),
+    toolsImageModel: byId('tools-image-model'),
+    toolsImageHint: byId('tools-image-hint'),
+    quickImageForm: byId('quick-image-form'),
+    quickImagePrompt: byId('quick-image-prompt'),
+    quickImageAspect: byId('quick-image-aspect'),
+    quickImageBtn: byId('quick-image-btn'),
     securityLink1: byId('security-link-1'),
     securityLink2: byId('security-link-2'),
     modalRoot: byId('modal-root'),
@@ -486,6 +526,7 @@ function loadPrefs() {
     drawerTab: 'endpoints',
     chatFilter: 'all',
     manualEndpointId: null,
+    tools: { ...normalizeToolSettings({}) },
   };
   let raw = null;
   try {
@@ -516,9 +557,10 @@ function loadPrefs() {
       ? raw.collapsedFolders.filter((f) => typeof f === 'string')
       : [],
     seeded: Boolean(raw.seeded),
-    drawerTab: ['endpoints', 'models', 'parameters', 'presets'].includes(raw.drawerTab) ? raw.drawerTab : 'endpoints',
+    drawerTab: ['endpoints', 'models', 'parameters', 'presets', 'tools'].includes(raw.drawerTab) ? raw.drawerTab : 'endpoints',
     chatFilter: ['all', 'pinned', 'archived'].includes(raw.chatFilter) ? raw.chatFilter : 'all',
     manualEndpointId: typeof raw.manualEndpointId === 'string' ? raw.manualEndpointId : null,
+    tools: normalizeToolSettings(raw.tools),
   };
 }
 
@@ -538,6 +580,7 @@ function savePrefs() {
         drawerTab: state.ui.drawerTab,
         chatFilter: state.ui.chatFilter,
         manualEndpointId: state.ui.manualEndpointId,
+        tools: state.ui.tools,
       }),
     );
   } catch {
@@ -1335,9 +1378,101 @@ function telemetryHTML(message) {
   return html;
 }
 
+function toolIconName(name) {
+  if (name === 'get_weather') return 'cloud-sun';
+  if (name === 'web_search') return 'globe';
+  if (name === 'fetch_url') return 'book-open';
+  if (name === 'generate_image') return 'image';
+  return 'wrench';
+}
+
+function summarizeToolArgs(name, args) {
+  if (!args || typeof args !== 'object') return '';
+  if (name === 'get_weather') return args.location ? String(args.location) : '';
+  if (name === 'web_search') return args.query ? `“${truncate(args.query, 64)}”` : '';
+  if (name === 'fetch_url') return truncate(args.url || '', 76);
+  if (name === 'generate_image') return truncate(args.prompt || '', 76);
+  try {
+    return truncate(JSON.stringify(args), 76);
+  } catch {
+    return '';
+  }
+}
+
+function toolTraceHTML(message, { streaming = false } = {}) {
+  const tools = Array.isArray(message.tools) ? message.tools : [];
+  if (!tools.length) return '';
+  const running = tools.some((tool) => tool.status === 'running');
+  const title = running ? 'Using tools…' : `Tools used · ${tools.length}`;
+  const items = tools
+    .map((tool) => {
+      const meta = TOOL_LABELS[tool.name] || tool.name || 'Tool';
+      const argsText = summarizeToolArgs(tool.name, tool.args);
+      const status = tool.status === 'running' ? 'running' : tool.ok === false || tool.status === 'error' ? 'error' : 'done';
+      const statusIcon =
+        status === 'running'
+          ? '<span class="tool-spinner" aria-hidden="true"></span>'
+          : icon(status === 'error' ? 'x-circle' : 'check-circle');
+      const summaryText = tool.summary || (status === 'running' ? 'Running…' : status === 'error' ? 'Failed' : 'Done');
+      return `<li class="tool-item is-${status}">
+        <span class="tool-item-status" aria-hidden="true">${statusIcon}</span>
+        <div class="tool-item-main">
+          <div class="tool-item-head">
+            <strong>${escapeHtml(meta)}</strong>
+            ${argsText ? `<span class="tool-item-args">${escapeHtml(argsText)}</span>` : ''}
+            ${tool.durationMs != null ? `<span class="tool-item-time">${escapeHtml(formatDuration(tool.durationMs))}</span>` : ''}
+          </div>
+          <p class="tool-item-summary">${escapeHtml(summaryText)}</p>
+        </div>
+      </li>`;
+    })
+    .join('');
+  return `<details class="tool-trace"${streaming || running ? ' open' : ''}>
+    <summary>
+      <span class="tool-trace-icon" aria-hidden="true">${icon('wrench')}</span>
+      <span class="tool-trace-title">${escapeHtml(title)}</span>
+      <span class="tool-trace-hint">${running ? 'working' : 'click to expand'}</span>
+    </summary>
+    <ol class="tool-list">${items}</ol>
+  </details>`;
+}
+
+function imageSrc(image) {
+  return String(image?.dataUrl || image?.url || '');
+}
+
+function userImagesHTML(message) {
+  const images = Array.isArray(message.images) ? message.images.filter((image) => imageSrc(image)) : [];
+  if (!images.length) return '';
+  return `<div class="msg-images">${images
+    .map(
+      (image) =>
+        `<button type="button" class="msg-image-btn" data-action="open-image" data-message-id="${escapeHtml(message.id)}" data-image-id="${escapeHtml(image.id)}" title="Open image: ${escapeHtml(image.alt || image.name || 'Attached image')}"><img src="${escapeHtml(imageSrc(image))}" alt="${escapeHtml(image.alt || image.name || 'Attached image')}" loading="lazy"></button>`,
+    )
+    .join('')}</div>`;
+}
+
+function generatedImagesHTML(message) {
+  const images = Array.isArray(message.images) ? message.images.filter((image) => imageSrc(image)) : [];
+  if (!images.length) return '';
+  return `<div class="msg-images generated-images">${images
+    .map((image) => {
+      const captionBits = [];
+      if (image.provider) captionBits.push(`<strong>${escapeHtml(image.provider)}</strong>`);
+      if (image.model) captionBits.push(escapeHtml(image.model));
+      if (image.prompt) captionBits.push(escapeHtml(truncate(image.prompt, 140)));
+      return `<figure class="generated-figure">
+        <button type="button" class="msg-image-btn" data-action="open-image" data-message-id="${escapeHtml(message.id)}" data-image-id="${escapeHtml(image.id)}" title="Open generated image"><img src="${escapeHtml(imageSrc(image))}" alt="${escapeHtml(image.alt || image.prompt || 'Generated image')}" loading="lazy"></button>
+        ${captionBits.length ? `<figcaption class="generated-caption">${captionBits.join(' · ')}</figcaption>` : ''}
+      </figure>`;
+    })
+    .join('')}</div>`;
+}
+
 function userActionsHTML(message) {
+  const copyDisabled = !String(message.content || '').trim() ? ' disabled' : '';
   return `<div class="msg-actions">
-    <button type="button" class="msg-action" data-action="copy-message" title="Copy message text">${icon('copy')}<span>Copy</span></button>
+    <button type="button" class="msg-action" data-action="copy-message"${copyDisabled} title="Copy message text">${icon('copy')}<span>Copy</span></button>
     <button type="button" class="msg-action" data-action="edit-branch" title="Edit this message and branch into a new chat">${icon('branch')}<span>Edit &amp; branch</span></button>
   </div>`;
 }
@@ -1346,7 +1481,13 @@ function assistantMainHTML(chat, message, index, { streaming = false } = {}) {
   const isStreaming = streaming || message.status === 'streaming';
   const isLast = index === chat.messages.length - 1;
   const modelLabel = message.modelId || 'Assistant';
+  const tools = Array.isArray(message.tools) ? message.tools : [];
+  const toolRunning = tools.some((tool) => tool.status === 'running');
   let body = '';
+
+  if (tools.length) {
+    body += toolTraceHTML(message, { streaming: isStreaming });
+  }
 
   if (message.reasoning) {
     body += renderReasoning(message.reasoning, { open: isStreaming, label: 'Thinking' });
@@ -1363,17 +1504,19 @@ function assistantMainHTML(chat, message, index, { streaming = false } = {}) {
     if (message.content) {
       body += '<span class="stream-caret" aria-hidden="true"></span>';
     } else {
-      const label = message.reasoning ? 'Writing answer…' : 'Thinking…';
+      const label = toolRunning ? 'Using tools…' : message.reasoning ? 'Writing answer…' : 'Thinking…';
       body += `<div class="typing"><span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span><span>${label}</span></div>`;
     }
   }
+
+  body += generatedImagesHTML(message);
 
   if (message.status === 'error' && message.error) {
     body += diagnosticHTML(message.error);
   }
 
   if (message.status === 'stopped') {
-    body += `<div class="stopped-note">${icon('stop')}<span>${message.content || message.reasoning ? 'Generation stopped — partial output kept.' : 'Stopped before any output.'}</span></div>`;
+    body += `<div class="stopped-note">${icon('stop')}<span>${message.content || message.reasoning || message.images?.length ? 'Generation stopped — partial output kept.' : 'Stopped before any output.'}</span></div>`;
   }
 
   const copyDisabled = !message.content ? ' disabled' : '';
@@ -1395,6 +1538,10 @@ function assistantMainHTML(chat, message, index, { streaming = false } = {}) {
 
 function messageHTML(chat, message, index) {
   if (message.role === 'user') {
+    const imagesHtml = userImagesHTML(message);
+    const contentHtml = String(message.content || '').trim()
+      ? `<div class="msg-content markdown">${renderMarkdown(message.content)}</div>`
+      : '';
     return `<article class="message message-user" data-message-id="${escapeHtml(message.id)}" data-message-index="${index}">
       <div class="msg-avatar msg-avatar-user" aria-hidden="true">Y</div>
       <div class="msg-main">
@@ -1402,7 +1549,8 @@ function messageHTML(chat, message, index) {
           <span class="msg-author">You</span>
           <time class="msg-time" datetime="${new Date(message.createdAt).toISOString()}">${escapeHtml(formatTime(message.createdAt))}</time>
         </header>
-        <div class="msg-content markdown">${renderMarkdown(message.content)}</div>
+        ${imagesHtml}
+        ${contentHtml}
         ${userActionsHTML(message)}
       </div>
     </article>`;
@@ -1490,6 +1638,157 @@ function autoGrowComposer() {
   els.composerInput.rows = Math.min(8, Math.max(1, lines));
 }
 
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Could not read the image file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function loadImageElement(src) {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error('Could not decode the image file.'));
+    image.src = src;
+  });
+}
+
+async function prepareImageAttachment(file) {
+  const allowed = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+  if (!allowed.includes(file.type)) {
+    throw new Error(`${file.name || 'That file'} is not a supported image (use PNG, JPEG, WebP, or GIF).`);
+  }
+  if (file.size > MAX_IMAGE_FILE_BYTES) {
+    throw new Error(`${file.name || 'That image'} is larger than 10 MB.`);
+  }
+  const original = await readFileAsDataUrl(file);
+  const image = await loadImageElement(original);
+  let width = image.naturalWidth || image.width;
+  let height = image.naturalHeight || image.height;
+  let dataUrl = original;
+  let mimeType = file.type;
+  let size = file.size;
+
+  const maxDimension = 1600;
+  const needsResize =
+    file.type !== 'image/gif' &&
+    (Math.max(width, height) > maxDimension || file.size > 1_400_000 || original.length > 2_000_000);
+  if (needsResize) {
+    const scale = Math.min(1, maxDimension / Math.max(width, height));
+    const targetWidth = Math.max(1, Math.round(width * scale));
+    const targetHeight = Math.max(1, Math.round(height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const context = canvas.getContext('2d');
+    if (context) {
+      context.drawImage(image, 0, 0, targetWidth, targetHeight);
+      const outputMime = file.type === 'image/png' ? 'image/webp' : 'image/jpeg';
+      let output = '';
+      try {
+        output = canvas.toDataURL(outputMime, 0.86);
+      } catch {
+        output = '';
+      }
+      if (output.startsWith('data:image/')) {
+        const mimeMatch = output.match(/^data:(image\/[a-z0-9.+-]+);/i);
+        dataUrl = output;
+        mimeType = mimeMatch ? mimeMatch[1] : outputMime;
+        width = targetWidth;
+        height = targetHeight;
+        const comma = output.indexOf(',');
+        size = Math.max(0, Math.round((output.length - comma - 1) * 0.75));
+      }
+    }
+  }
+
+  return {
+    id: createId('img'),
+    name: (file.name || 'pasted-image').slice(0, 120),
+    mimeType,
+    dataUrl,
+    width,
+    height,
+    size,
+  };
+}
+
+function renderComposerAttachments() {
+  if (!els.composerAttachments) return;
+  const images = state.pendingImages;
+  els.composerAttachments.hidden = images.length === 0;
+  els.composerAttachments.innerHTML = images
+    .map(
+      (image) =>
+        `<div class="attachment-chip">
+          <img src="${escapeHtml(image.dataUrl)}" alt="${escapeHtml(image.name)}">
+          <span class="attachment-chip-name">${escapeHtml(image.name)}</span>
+          <button type="button" class="attachment-remove" data-action="remove-pending-image" data-image-id="${escapeHtml(image.id)}" aria-label="Remove ${escapeHtml(image.name)}" title="Remove image">${icon('x')}</button>
+        </div>`,
+    )
+    .join('');
+  if (els.attachImageBtn) {
+    els.attachImageBtn.setAttribute(
+      'aria-label',
+      images.length ? `Attach images (${images.length} of ${MAX_IMAGES_PER_MESSAGE} attached)` : 'Attach images',
+    );
+    els.attachImageBtn.disabled = images.length >= MAX_IMAGES_PER_MESSAGE;
+  }
+}
+
+async function addPendingImages(fileList) {
+  const files = Array.from(fileList || []);
+  if (files.length === 0) return;
+  const remaining = MAX_IMAGES_PER_MESSAGE - state.pendingImages.length;
+  if (remaining <= 0) {
+    toast(`You can attach up to ${MAX_IMAGES_PER_MESSAGE} images per message.`, { type: 'warning' });
+    return;
+  }
+  const accepted = files.slice(0, remaining);
+  if (files.length > remaining) {
+    toast(`Only ${remaining} more image${remaining === 1 ? '' : 's'} can be attached to this message.`, { type: 'warning' });
+  }
+  for (const file of accepted) {
+    if (state.pendingImages.length >= MAX_IMAGES_PER_MESSAGE) break;
+    try {
+      const attachment = await prepareImageAttachment(file);
+      state.pendingImages.push(attachment);
+    } catch (error) {
+      toast(error?.message || 'Could not attach that image.', { type: 'error', title: 'Image not attached' });
+    }
+  }
+  renderComposerAttachments();
+  autoGrowComposer();
+  updateComposerState();
+}
+
+function removePendingImage(imageId) {
+  state.pendingImages = state.pendingImages.filter((image) => image.id !== imageId);
+  renderComposerAttachments();
+  updateComposerState();
+}
+
+function clipboardImageFiles(event) {
+  const clipboard = event.clipboardData;
+  if (!clipboard) return [];
+  const files = [];
+  for (const item of Array.from(clipboard.items || [])) {
+    if (item.kind === 'file' && item.type.startsWith('image/')) {
+      const file = item.getAsFile();
+      if (file) files.push(file);
+    }
+  }
+  if (files.length === 0) {
+    for (const file of Array.from(clipboard.files || [])) {
+      if (file.type.startsWith('image/')) files.push(file);
+    }
+  }
+  return files;
+}
+
 function updateComposerState() {
   if (!els.composerForm) return;
   const streaming = state.streaming;
@@ -1497,6 +1796,8 @@ function updateComposerState() {
   const streamingHere = Boolean(streaming && chat && streaming.chatId === chat.id);
   const hasEndpoint = Boolean(getSelectedEndpoint());
   const hasText = Boolean(els.composerInput.value.trim());
+  const imageCount = state.pendingImages.length;
+  const hasContent = hasText || imageCount > 0;
 
   els.stopBtn.hidden = !streaming;
   els.sendBtn.hidden = Boolean(streaming);
@@ -1510,9 +1811,12 @@ function updateComposerState() {
       : 'A response is still streaming in another chat.';
   } else {
     els.composerInput.placeholder = hasEndpoint ? 'Message RomanChat…' : 'Choose a model, then write a message…';
-    els.composerHint.textContent = 'Enter to send · Shift+Enter for newline';
+    els.composerHint.textContent =
+      imageCount > 0
+        ? `${imageCount} image${imageCount === 1 ? '' : 's'} attached · Enter to send`
+        : 'Enter to send · Shift+Enter for newline';
   }
-  els.sendBtn.disabled = Boolean(streaming) || !hasText || !hasEndpoint;
+  els.sendBtn.disabled = Boolean(streaming) || !hasContent || !hasEndpoint;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1849,6 +2153,7 @@ function syncParamsPanel() {
 
   populatePresetSelect(settings.presetId);
   updatePresetSelectionUI();
+  if (els.toolsChatEnabled) syncToolsPanel();
 }
 
 function updateActiveSettings(patch, { clearPreset = true } = {}) {
@@ -1877,6 +2182,7 @@ function applyPreset(presetId, { silent = false } = {}) {
     maxTokens: preset.maxTokens,
     numCtx: preset.numCtx,
     stream: preset.stream,
+    toolsEnabled: chat ? chat.settings.toolsEnabled !== false : state.ui.draftSettings.toolsEnabled !== false,
     presetId: preset.id,
   });
   if (chat) {
@@ -1957,11 +2263,335 @@ function renderPresetsList() {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Tools panel, quick image generation & image lightbox                       */
+/* -------------------------------------------------------------------------- */
+
+function currentToolSettings() {
+  return normalizeToolSettings(state.ui.tools);
+}
+
+function updateToolsImageHint() {
+  if (!els.toolsImageHint) return;
+  const config = currentToolSettings();
+  const selected = els.toolsImageEndpoint.value;
+  const chatEndpoint = getSelectedEndpoint();
+  let hint = '';
+
+  if (selected === 'local') {
+    hint = 'Uses the built-in procedural SVG illustrator. No network request or API key.';
+  } else if (selected) {
+    const endpoint = state.endpoints.find((item) => item.id === selected);
+    if (!endpoint) {
+      hint = 'The selected image endpoint is missing or disabled. Choose another one or use the built-in illustrator.';
+    } else if (isDemoEndpoint(endpoint)) {
+      hint = 'Demo endpoint: uses the built-in procedural SVG illustrator. No network request.';
+    } else if (endpoint.kind === 'ollama') {
+      hint = 'Ollama endpoints do not provide an image generation API. Choose an OpenAI-compatible endpoint or the built-in illustrator.';
+    } else if (config.imageModel) {
+      hint = `Calls POST ${endpoint.baseUrl.replace(/\/+$/, '')}/images/generations with model “${config.imageModel}”.`;
+    } else {
+      hint = 'Enter an image model (for example dall-e-3 or a FLUX model) to call this endpoint.';
+    }
+  } else if (chatEndpoint && isDemoEndpoint(chatEndpoint)) {
+    hint = 'Auto: the current chat endpoint is the offline demo, so the built-in local SVG illustrator is used.';
+  } else if (chatEndpoint && chatEndpoint.kind === 'openai' && config.imageModel) {
+    hint = `Auto: uses the chat endpoint (${chatEndpoint.name}) with model “${config.imageModel}”.`;
+  } else {
+    hint = 'Auto: uses the chat endpoint with the image model above when it is OpenAI-compatible; otherwise it falls back to the built-in local SVG illustrator.';
+  }
+  els.toolsImageHint.textContent = hint;
+}
+
+function syncToolsPanel() {
+  if (!els.toolsChatEnabled) return;
+  const config = currentToolSettings();
+  const settings = currentSettings();
+  els.toolsChatEnabled.checked = settings.toolsEnabled !== false;
+  els.toolWeatherEnabled.checked = config.weather;
+  els.toolSearchEnabled.checked = config.search;
+  els.toolBrowseEnabled.checked = config.browse;
+  els.toolImageEnabled.checked = config.image;
+  els.toolsSearchProvider.value = config.searchProvider;
+  els.toolsSearxngUrl.value = config.searxngUrl;
+  els.toolsSearxngField.hidden = config.searchProvider !== 'searxng';
+  els.toolsReaderProxy.value = config.readerProxy;
+
+  const enabledEndpoints = state.endpoints.filter((endpoint) => endpoint.enabled);
+  const selected = config.imageEndpointId;
+  const validSelected =
+    selected === 'local' || enabledEndpoints.some((endpoint) => endpoint.id === selected) ? selected : '';
+  if (validSelected !== selected) {
+    state.ui.tools.imageEndpointId = validSelected;
+    savePrefs();
+  }
+  els.toolsImageEndpoint.innerHTML = [
+    '<option value="">Auto (same as chat)</option>',
+    '<option value="local">Built-in local illustration</option>',
+    ...enabledEndpoints.map(
+      (endpoint) =>
+        `<option value="${escapeHtml(endpoint.id)}">${escapeHtml(endpoint.name)}${isDemoEndpoint(endpoint) ? ' (local demo art)' : endpoint.kind === 'ollama' ? ' (no image API)' : ''}</option>`,
+    ),
+  ].join('');
+  els.toolsImageEndpoint.value = validSelected;
+  els.toolsImageModel.value = config.imageModel;
+  updateToolsImageHint();
+}
+
+async function handleQuickImageSubmit(event) {
+  event.preventDefault();
+  if (state.streaming) {
+    toast('Wait for the current response to finish, or stop it first.', { type: 'warning' });
+    return;
+  }
+  const prompt = els.quickImagePrompt.value.trim();
+  if (!prompt) {
+    els.quickImagePrompt.focus();
+    toast('Describe the image you want to generate.', { type: 'warning' });
+    return;
+  }
+  const aspect = els.quickImageAspect.value || 'square';
+  els.quickImagePrompt.value = '';
+  await runQuickImageGeneration(prompt, aspect);
+}
+
+function finalizeImageJob(chat, assistant, streamCtx, startedAt) {
+  if (state.streaming === streamCtx) state.streaming = null;
+  const totalMs = Math.max(0, Math.round(nowMs() - startedAt));
+  assistant.telemetry = {
+    ttftMs: null,
+    totalMs,
+    tokensPerSec: null,
+    completionTokens: null,
+    promptTokens: null,
+    totalTokens: null,
+    estimated: false,
+    stream: false,
+    finishReason: assistant.status === 'complete' ? 'stop' : null,
+  };
+  chat.updatedAt = Date.now();
+  if (state.currentChatId === chat.id) {
+    refreshMessageElement(chat, assistant.id);
+    if (state.stickToBottom) scrollToBottom();
+    else updateJumpButton();
+  }
+  renderSidebar();
+  renderTopbar();
+  renderWelcome();
+  updateComposerState();
+  flushChatSave(chat);
+}
+
+async function runQuickImageGeneration(prompt, aspect) {
+  if (state.streaming) return;
+  let chat = currentChat();
+  if (!chat) {
+    chat = createChatObject();
+    state.chats.push(chat);
+    setCurrentChatId(chat.id);
+  }
+  if (chat.archived) chat.archived = false;
+  if (chat.messages.length === 0) chat.title = truncate(`Image: ${prompt}`, 56);
+
+  const userMessage = {
+    id: createId('msg'),
+    role: 'user',
+    content: `Generate an image: ${prompt}`,
+    createdAt: Date.now(),
+  };
+  const toolEntry = {
+    id: createId('tool'),
+    name: 'generate_image',
+    args: { prompt, aspect },
+    status: 'running',
+    ok: false,
+    summary: 'Generating image…',
+    text: '',
+    durationMs: null,
+    round: 1,
+    imageId: null,
+  };
+  const assistant = {
+    id: createId('msg'),
+    role: 'assistant',
+    content: '',
+    reasoning: '',
+    createdAt: Date.now(),
+    endpointId: null,
+    endpointName: 'Image generation',
+    endpointKind: '',
+    modelId: '',
+    status: 'streaming',
+    telemetry: null,
+    error: null,
+    images: [],
+    tools: [toolEntry],
+  };
+  chat.messages.push(userMessage, assistant);
+  chat.updatedAt = Date.now();
+
+  const controller = new AbortController();
+  const startedAt = nowMs();
+  const streamCtx = {
+    chatId: chat.id,
+    messageId: assistant.id,
+    controller,
+    startedAt,
+    firstTokenAt: null,
+    content: '',
+    reasoning: '',
+    usage: null,
+    finishReason: null,
+    settings: { stream: false },
+    kind: 'image',
+  };
+  state.streaming = streamCtx;
+  state.stickToBottom = true;
+  renderSidebar();
+  renderTopbar();
+  renderConversation({ stick: true });
+  updateComposerState();
+  closeMobileSidebar();
+  closeDrawer({ restoreFocus: false });
+  await flushChatSave(chat);
+
+  try {
+    const result = await executeTool(
+      'generate_image',
+      { prompt, aspect },
+      {
+        signal: controller.signal,
+        endpoint: getSelectedEndpoint(),
+        endpoints: state.endpoints,
+        toolSettings: state.ui.tools,
+      },
+    );
+    toolEntry.durationMs = Math.max(0, Math.round(nowMs() - startedAt));
+    toolEntry.ok = Boolean(result.ok);
+    toolEntry.status = result.ok ? 'done' : 'error';
+    toolEntry.summary = result.summary || (result.ok ? 'Image generated' : 'Image generation failed');
+    toolEntry.text = result.text || '';
+    if (!result.ok) {
+      assistant.status = 'error';
+      assistant.error = {
+        code: 'IMAGE_GENERATION_FAILED',
+        title: 'Image generation failed',
+        message: result.error || 'The image could not be generated.',
+        detail: '',
+        actions: ['Check Tools → Image generation settings, or choose the built-in local illustration generator.'],
+      };
+    } else {
+      const image = result.image;
+      const imageId = createId('img');
+      assistant.images = [
+        {
+          id: imageId,
+          ...(image.dataUrl ? { dataUrl: image.dataUrl } : {}),
+          ...(image.url ? { url: image.url } : {}),
+          name: truncate(prompt, 80),
+          alt: image.alt || `Generated image: ${prompt}`,
+          width: image.width || null,
+          height: image.height || null,
+          mimeType: image.mimeType || 'image/png',
+          prompt,
+          provider: image.provider || 'Image generation',
+          model: image.model || '',
+          local: Boolean(image.local),
+        },
+      ];
+      toolEntry.imageId = imageId;
+      assistant.endpointName = image.provider || 'Image generation';
+      assistant.modelId = image.model || (image.local ? 'local-art' : 'image-model');
+      assistant.content = `Generated an image for: **${prompt.replace(/\*\*/g, '')}**`;
+      assistant.status = 'complete';
+      assistant.error = null;
+    }
+    finalizeImageJob(chat, assistant, streamCtx, startedAt);
+  } catch (error) {
+    toolEntry.durationMs = Math.max(0, Math.round(nowMs() - startedAt));
+    const aborted = controller.signal.aborted || error?.code === 'ABORTED' || error?.name === 'AbortError';
+    toolEntry.status = 'error';
+    toolEntry.ok = false;
+    toolEntry.summary = aborted ? 'Cancelled.' : error?.message || 'Image generation failed.';
+    assistant.status = aborted ? 'stopped' : 'error';
+    if (!aborted) {
+      assistant.error = {
+        code: 'IMAGE_GENERATION_FAILED',
+        title: 'Image generation failed',
+        message: error?.message || 'The image could not be generated.',
+        detail: '',
+        actions: ['Check Tools → Image generation settings, or choose the built-in local illustration generator.'],
+      };
+    }
+    finalizeImageJob(chat, assistant, streamCtx, startedAt);
+  } finally {
+    if (state.streaming === streamCtx) state.streaming = null;
+    if (els.stopBtn) els.stopBtn.disabled = false;
+    updateComposerState();
+    renderTopbar();
+  }
+}
+
+function downloadImage(image) {
+  const src = imageSrc(image);
+  if (!src) return;
+  const mime = image.mimeType && image.mimeType !== 'image/*' ? image.mimeType : 'image/png';
+  const extensions = {
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/jpg': 'jpg',
+    'image/webp': 'webp',
+    'image/gif': 'gif',
+    'image/svg+xml': 'svg',
+  };
+  const extension = extensions[mime] || 'png';
+  const base = safeFilename(image.prompt || image.name || image.alt || 'romanchat-image', 'romanchat-image');
+  const link = document.createElement('a');
+  link.href = src;
+  link.download = `${base}.${extension}`;
+  if (/^https?:/i.test(src)) {
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+  }
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
+function openImageModal(image) {
+  const src = imageSrc(image);
+  if (!src) return;
+  const isGenerated = Boolean(image.prompt || image.provider);
+  const subtitle = [image.provider, image.model].filter(Boolean).join(' · ') || image.name || '';
+  const meta = [
+    image.width && image.height ? `${image.width} × ${image.height}` : '',
+    image.size ? formatBytes(image.size) : '',
+    image.mimeType && image.mimeType !== 'image/*' ? image.mimeType : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  openModal({
+    title: isGenerated ? 'Generated image' : 'Image preview',
+    eyebrow: 'Image',
+    subtitle,
+    size: 'lg',
+    bodyHTML: `<div class="lightbox-wrap"><img class="lightbox-image" src="${escapeHtml(src)}" alt="${escapeHtml(image.alt || image.name || 'Image')}"></div>
+      ${image.prompt ? `<p class="lightbox-prompt">${escapeHtml(image.prompt)}</p>` : ''}
+      ${meta ? `<p class="form-hint">${escapeHtml(meta)}</p>` : ''}`,
+    submitLabel: 'Close',
+    hideCancel: true,
+    extraFooterHTML: `<button type="button" class="btn" id="image-download-btn">${icon('download')}<span>Download</span></button>`,
+    onMount(modal) {
+      modal.form.querySelector('#image-download-btn')?.addEventListener('click', () => downloadImage(image));
+    },
+  });
+}
+
+/* -------------------------------------------------------------------------- */
 /* Drawer tabs & overlays                                                     */
 /* -------------------------------------------------------------------------- */
 
 function activateTab(tab, { focus = false } = {}) {
-  const allowed = ['endpoints', 'models', 'parameters', 'presets'];
+  const allowed = ['endpoints', 'models', 'parameters', 'presets', 'tools'];
   const next = allowed.includes(tab) ? tab : 'endpoints';
   state.ui.drawerTab = next;
   savePrefs();
@@ -1970,12 +2600,14 @@ function activateTab(tab, { focus = false } = {}) {
     models: els.tabModels,
     parameters: els.tabParameters,
     presets: els.tabPresets,
+    tools: els.tabTools,
   };
   const panelMap = {
     endpoints: els.panelEndpoints,
     models: els.panelModels,
     parameters: els.panelParameters,
     presets: els.panelPresets,
+    tools: els.panelTools,
   };
   for (const name of allowed) {
     const selected = name === next;
@@ -1989,6 +2621,7 @@ function activateTab(tab, { focus = false } = {}) {
   else if (next === 'models') renderModelsPanel();
   else if (next === 'parameters') syncParamsPanel();
   else if (next === 'presets') renderPresetsList();
+  else if (next === 'tools') syncToolsPanel();
   if (focus) tabMap[next].focus();
 }
 
@@ -2089,6 +2722,7 @@ function openModal({
   onSubmit = null,
   danger = false,
   hideCancel = false,
+  extraFooterHTML = '',
   onMount = null,
   onClose = null,
   initialFocus = null,
@@ -2113,6 +2747,7 @@ function openModal({
         <div class="modal-body">${bodyHTML}</div>
         <p class="modal-error" data-modal-error role="alert" hidden></p>
         <footer class="modal-foot">
+          ${extraFooterHTML}
           ${cancelHtml}
           <button type="submit" class="${danger ? 'btn btn-danger' : 'btn btn-primary'}" data-modal-submit>${escapeHtml(submitLabel)}</button>
         </footer>
@@ -2742,7 +3377,18 @@ function openEditBranchModal(messageIndex) {
         archived: false,
         folder: chat.folder || '',
         settings: normalizeSettings(chat.settings),
-        messages: [...priorMessages, { id: createId('msg'), role: 'user', content: text, createdAt: Date.now() }],
+        messages: [
+          ...priorMessages,
+          {
+            id: createId('msg'),
+            role: 'user',
+            content: text,
+            createdAt: Date.now(),
+            ...(Array.isArray(message.images) && message.images.length
+              ? { images: deepClone(message.images) }
+              : {}),
+          },
+        ],
       };
       state.chats.push(newChat);
       setCurrentChatId(newChat.id);
@@ -3520,12 +4166,55 @@ function buildApiMessages(chat) {
   if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
   for (const message of chat.messages) {
     if (message.role === 'user') {
-      if (String(message.content || '').trim()) messages.push({ role: 'user', content: message.content });
+      const text = String(message.content || '');
+      const images = Array.isArray(message.images)
+        ? message.images.filter((image) => image && (image.dataUrl || image.url))
+        : [];
+      if (text.trim() || images.length) {
+        messages.push({ role: 'user', content: text, ...(images.length ? { images } : {}) });
+      }
     } else if (message.role === 'assistant') {
       if (String(message.content || '').trim()) messages.push({ role: 'assistant', content: message.content });
     }
   }
   return messages;
+}
+
+function mergeUsageTotals(aggregate, usage) {
+  if (!usage) return aggregate;
+  aggregate.present = true;
+  for (const key of ['promptTokens', 'completionTokens', 'totalTokens']) {
+    if (usage[key] != null) aggregate[key] = (aggregate[key] ?? 0) + usage[key];
+  }
+  return aggregate;
+}
+
+function parseToolArguments(raw) {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+function toolOutputForModel(name, result) {
+  const text = String(result?.text || result?.error || '').trim();
+  return (text || `Tool ${name} returned no output.`).slice(0, 12_000);
+}
+
+function toolErrorDiagnostic(error, fallback = 'Tool failed.') {
+  return {
+    code: 'TOOL_ERROR',
+    title: 'Tool failed',
+    message: error?.message || fallback,
+    detail: '',
+    actions: ['Check the Tools tab settings, or turn the tool off and try again.'],
+  };
 }
 
 function emptyResponseError(endpoint) {
@@ -3588,7 +4277,7 @@ function finalizeStream(chat, assistant, streamCtx, { status, error = null }) {
 
   const totalMs = Math.max(0, nowMs() - streamCtx.startedAt);
   const ttftMs = streamCtx.firstTokenAt != null ? Math.max(0, streamCtx.firstTokenAt - streamCtx.startedAt) : null;
-  const usage = streamCtx.usage || null;
+  const usage = streamCtx.usage && streamCtx.usage.present ? streamCtx.usage : null;
   let completionTokens = usage?.completionTokens ?? null;
   const estimated = completionTokens == null;
   if (completionTokens == null) {
@@ -3643,6 +4332,9 @@ async function generateAssistant(chat) {
   const settings = normalizeSettings(chat.settings);
   const apiMessages = buildApiMessages(chat);
   const startedAt = nowMs();
+  const toolSettings = currentToolSettings();
+  const toolSchemas = settings.toolsEnabled !== false ? getToolSchemas(toolSettings) : [];
+  let toolsForRequest = toolSchemas.length ? toolSchemas : null;
 
   const assistant = {
     id: createId('msg'),
@@ -3667,11 +4359,13 @@ async function generateAssistant(chat) {
       finishReason: null,
     },
     error: null,
+    tools: [],
   };
   chat.messages.push(assistant);
   chat.updatedAt = Date.now();
 
   const controller = new AbortController();
+  const usageTotals = { present: false, promptTokens: null, completionTokens: null, totalTokens: null };
   const streamCtx = {
     chatId: chat.id,
     messageId: assistant.id,
@@ -3680,7 +4374,7 @@ async function generateAssistant(chat) {
     firstTokenAt: null,
     content: '',
     reasoning: '',
-    usage: null,
+    usage: usageTotals,
     finishReason: null,
     responseModel: null,
     settings,
@@ -3701,78 +4395,270 @@ async function generateAssistant(chat) {
   let cleanup = null;
 
   try {
-    const request = await performChatRequest(
-      endpoint,
-      { model: selection.modelId, messages: apiMessages, settings, stream: settings.stream },
-      { signal: controller.signal, timeoutMs: CONNECT_TIMEOUT_MS },
-    );
-    cleanup = request.cleanup;
+    for (let round = 1; round <= MAX_AGENT_ROUNDS; round += 1) {
+      let roundContent = '';
+      let roundReasoning = '';
 
-    const contentType = String(request.response.headers.get('content-type') || '').toLowerCase();
-    const treatAsJson = !settings.stream || contentType.includes('application/json');
+      let request;
+      try {
+        request = await performChatRequest(
+          endpoint,
+          {
+            model: selection.modelId,
+            messages: apiMessages,
+            settings,
+            stream: settings.stream,
+            tools: toolsForRequest,
+          },
+          { signal: controller.signal, timeoutMs: CONNECT_TIMEOUT_MS },
+        );
+      } catch (error) {
+        const detail = `${error?.message || ''} ${error?.detail || ''} ${error?.diagnostic?.message || ''} ${error?.diagnostic?.detail || ''}`;
+        const status = Number(error?.status || error?.diagnostic?.status || 0);
+        const toolRejected =
+          Boolean(toolsForRequest) &&
+          [400, 422].includes(status) &&
+          /\b(tool|tools|function|functions)\b/i.test(detail);
+        if (!toolRejected) throw error;
+        // Compatibility fallback: some models/gateways reject tool definitions.
+        toolsForRequest = null;
+        streamCtx.toolsUnsupported = true;
+        toast('This model rejected tool definitions, so RomanChat retried without tools. You can turn tools off in the Tools tab.', {
+          type: 'warning',
+          title: 'Tools not supported by this model',
+          duration: 5200,
+        });
+        request = await performChatRequest(
+          endpoint,
+          { model: selection.modelId, messages: apiMessages, settings, stream: settings.stream, tools: null },
+          { signal: controller.signal, timeoutMs: CONNECT_TIMEOUT_MS },
+        );
+      }
+      cleanup = request.cleanup;
 
-    if (treatAsJson) {
-      const payload = await readResponseJson(request.response, {
-        cleanup,
-        didTimeout: request.didTimeout,
-        signal: controller.signal,
-        endpoint,
+      const contentType = String(request.response.headers.get('content-type') || '').toLowerCase();
+      const treatAsJson = !settings.stream || contentType.includes('application/json');
+      let result;
+
+      if (treatAsJson) {
+        const payload = await readResponseJson(request.response, {
+          cleanup,
+          didTimeout: request.didTimeout,
+          signal: controller.signal,
+          endpoint,
+        });
+        cleanup = null;
+        if (controller.signal.aborted) {
+          throw new StreamError('Generation stopped.', 'ABORTED');
+        }
+        result = extractNonStreamResult(request.protocol, payload, endpoint);
+        const hasPayload =
+          String(result.content || '').trim() ||
+          String(result.reasoning || '').trim() ||
+          (Array.isArray(result.toolCalls) && result.toolCalls.length > 0);
+        if (!hasPayload) throw emptyResponseError(endpoint);
+        if ((result.content || result.reasoning) && streamCtx.firstTokenAt == null) {
+          streamCtx.firstTokenAt = nowMs();
+        }
+        streamCtx.content += result.content || '';
+        streamCtx.reasoning += result.reasoning || '';
+        assistant.content = streamCtx.content;
+        assistant.reasoning = streamCtx.reasoning;
+        roundContent = result.content || '';
+        roundReasoning = result.reasoning || '';
+        mergeUsageTotals(usageTotals, result.usage);
+        streamCtx.usage = usageTotals;
+        streamCtx.finishReason = result.finishReason || 'stop';
+        streamCtx.responseModel = result.model || null;
+        if (roundContent || roundReasoning) {
+          assistant.telemetry = computeLiveTelemetry(streamCtx);
+          if (state.currentChatId === chat.id) {
+            refreshMessageElement(chat, assistant.id);
+            if (state.stickToBottom) scrollToBottom();
+            else updateJumpButton();
+          }
+        }
+      } else {
+        const contentStart = streamCtx.content.length;
+        const reasoningStart = streamCtx.reasoning.length;
+        const streamed = await readChatStream(request.response, request.protocol, {
+          signal: controller.signal,
+          idleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
+          onContent: (text) => {
+            if (streamCtx.firstTokenAt == null) streamCtx.firstTokenAt = nowMs();
+            contentBatcher.push(text);
+          },
+          onReasoning: (text) => {
+            if (streamCtx.firstTokenAt == null) streamCtx.firstTokenAt = nowMs();
+            reasoningBatcher.push(text);
+          },
+        });
+        cleanup?.();
+        cleanup = null;
+        contentBatcher.flush();
+        reasoningBatcher.flush();
+        const appliedContent = streamCtx.content.slice(contentStart);
+        if (streamed.content && appliedContent !== streamed.content) {
+          streamCtx.content = streamCtx.content.slice(0, contentStart) + streamed.content;
+          assistant.content = streamCtx.content;
+        }
+        roundContent = streamed.content || appliedContent;
+        const appliedReasoning = streamCtx.reasoning.slice(reasoningStart);
+        if (streamed.reasoning && appliedReasoning !== streamed.reasoning) {
+          streamCtx.reasoning = streamCtx.reasoning.slice(0, reasoningStart) + streamed.reasoning;
+          assistant.reasoning = streamCtx.reasoning;
+        }
+        roundReasoning = streamed.reasoning || appliedReasoning;
+        result = streamed;
+        mergeUsageTotals(usageTotals, streamed.usage);
+        streamCtx.usage = usageTotals;
+        streamCtx.finishReason = streamed.finishReason || 'stop';
+        streamCtx.responseModel = streamed.model || null;
+      }
+
+      const toolCalls = Array.isArray(result.toolCalls) ? result.toolCalls : [];
+      if (toolCalls.length === 0) {
+        if (!String(streamCtx.content || '').trim() && !String(streamCtx.reasoning || '').trim()) {
+          throw emptyResponseError(endpoint);
+        }
+        finalizeStream(chat, assistant, streamCtx, { status: 'complete' });
+        return;
+      }
+
+      if (!toolsForRequest) {
+        // The model returned tool calls even though no tools were offered.
+        if (!String(streamCtx.content || '').trim() && !String(streamCtx.reasoning || '').trim()) {
+          throw emptyResponseError(endpoint);
+        }
+        finalizeStream(chat, assistant, streamCtx, { status: 'complete' });
+        return;
+      }
+
+      if (round >= MAX_AGENT_ROUNDS) {
+        finalizeStream(chat, assistant, streamCtx, {
+          status: 'error',
+          error: {
+            code: 'TOOL_LIMIT',
+            title: 'Tool limit reached',
+            message: `The model kept requesting tools after ${MAX_AGENT_ROUNDS} rounds, so RomanChat stopped the loop.`,
+            detail: '',
+            actions: ['Ask a narrower question, or turn tools off in the Tools tab.'],
+          },
+        });
+        return;
+      }
+
+      const toolHistory = [];
+      for (const call of toolCalls) {
+        const args = parseToolArguments(call.arguments);
+        const traceEntry = {
+          id: createId('tool'),
+          name: call.name,
+          args,
+          status: 'running',
+          ok: false,
+          summary: 'Running…',
+          text: '',
+          durationMs: null,
+          round,
+          imageId: null,
+        };
+        assistant.tools.push(traceEntry);
+        assistant.telemetry = computeLiveTelemetry(streamCtx);
+        if (state.currentChatId === chat.id) {
+          refreshMessageElement(chat, assistant.id);
+          if (state.stickToBottom) scrollToBottom();
+          else updateJumpButton();
+        }
+        scheduleStreamingSave(chat);
+
+        const toolStarted = nowMs();
+        try {
+          const toolResult = await executeTool(call.name, args, {
+            signal: controller.signal,
+            endpoint,
+            endpoints: state.endpoints,
+            toolSettings: state.ui.tools,
+          });
+          traceEntry.durationMs = Math.max(0, Math.round(nowMs() - toolStarted));
+          traceEntry.ok = Boolean(toolResult.ok);
+          traceEntry.status = toolResult.ok ? 'done' : 'error';
+          traceEntry.summary = toolResult.summary || (toolResult.ok ? 'Done' : 'Tool failed');
+          traceEntry.text = String(toolResult.text || toolResult.error || '').slice(0, 6000);
+          if (toolResult.ok && toolResult.image) {
+            const generated = toolResult.image;
+            const imageId = createId('img');
+            if (!Array.isArray(assistant.images)) assistant.images = [];
+            assistant.images.push({
+              id: imageId,
+              ...(generated.dataUrl ? { dataUrl: generated.dataUrl } : {}),
+              ...(generated.url ? { url: generated.url } : {}),
+              name: truncate(args.prompt || 'generated-image', 80),
+              alt: generated.alt || `Generated image: ${args.prompt || 'image'}`,
+              width: generated.width || null,
+              height: generated.height || null,
+              mimeType: generated.mimeType || 'image/png',
+              prompt: generated.prompt || args.prompt || '',
+              provider: generated.provider || 'Image generation',
+              model: generated.model || '',
+              local: Boolean(generated.local),
+            });
+            traceEntry.imageId = imageId;
+          }
+          toolHistory.push({ call, output: toolOutputForModel(call.name, toolResult) });
+        } catch (error) {
+          traceEntry.durationMs = Math.max(0, Math.round(nowMs() - toolStarted));
+          traceEntry.status = 'error';
+          traceEntry.ok = false;
+          if (controller.signal.aborted || error?.code === 'ABORTED' || error?.name === 'AbortError') {
+            traceEntry.summary = 'Cancelled.';
+            throw error;
+          }
+          const message = error?.message || 'Tool failed.';
+          traceEntry.summary = message;
+          traceEntry.text = `Tool error: ${message}`;
+          toolHistory.push({ call, output: `Tool error: ${message}` });
+        }
+        assistant.telemetry = computeLiveTelemetry(streamCtx);
+        if (state.currentChatId === chat.id) {
+          refreshMessageElement(chat, assistant.id);
+          if (state.stickToBottom) scrollToBottom();
+          else updateJumpButton();
+        }
+        scheduleStreamingSave(chat);
+      }
+
+      apiMessages.push({
+        role: 'assistant',
+        content: roundContent || '',
+        tool_calls: toolCalls.map((call) => ({
+          id: call.id,
+          type: 'function',
+          function: { name: call.name, arguments: call.arguments || '{}' },
+        })),
       });
-      cleanup = null;
-      if (controller.signal.aborted) {
-        throw new StreamError('Generation stopped.', 'ABORTED');
+      for (const { call, output } of toolHistory) {
+        if (endpoint.kind === 'ollama') {
+          apiMessages.push({ role: 'tool', tool_name: call.name, content: output });
+        } else {
+          apiMessages.push({ role: 'tool', tool_call_id: call.id, content: output });
+        }
       }
-      const result = extractNonStreamResult(request.protocol, payload, endpoint);
-      if (!String(result.content || '').trim() && !String(result.reasoning || '').trim()) {
-        throw emptyResponseError(endpoint);
-      }
-      streamCtx.firstTokenAt = nowMs();
-      streamCtx.content = result.content || '';
-      streamCtx.reasoning = result.reasoning || '';
-      streamCtx.usage = result.usage || null;
-      streamCtx.finishReason = result.finishReason || 'stop';
-      streamCtx.responseModel = result.model || null;
-      assistant.content = streamCtx.content;
-      assistant.reasoning = streamCtx.reasoning;
-      finalizeStream(chat, assistant, streamCtx, { status: 'complete' });
-    } else {
-      const result = await readChatStream(request.response, request.protocol, {
-        signal: controller.signal,
-        idleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
-        onContent: (text) => {
-          if (streamCtx.firstTokenAt == null) streamCtx.firstTokenAt = nowMs();
-          contentBatcher.push(text);
-        },
-        onReasoning: (text) => {
-          if (streamCtx.firstTokenAt == null) streamCtx.firstTokenAt = nowMs();
-          reasoningBatcher.push(text);
-        },
-      });
-      cleanup?.();
-      cleanup = null;
-      contentBatcher.flush();
-      reasoningBatcher.flush();
-      if (result.content && result.content !== streamCtx.content) {
-        streamCtx.content = result.content;
-        assistant.content = result.content;
-      }
-      if (result.reasoning && result.reasoning !== streamCtx.reasoning) {
-        streamCtx.reasoning = result.reasoning;
-        assistant.reasoning = result.reasoning;
-      }
-      streamCtx.usage = result.usage || streamCtx.usage;
-      streamCtx.finishReason = result.finishReason || 'stop';
-      streamCtx.responseModel = result.model || null;
-      if (!String(streamCtx.content || '').trim() && !String(streamCtx.reasoning || '').trim()) {
-        throw emptyResponseError(endpoint);
-      }
-      finalizeStream(chat, assistant, streamCtx, { status: 'complete' });
+      // Continue to the next model round with the tool results in context.
     }
   } catch (error) {
     contentBatcher.flush();
     reasoningBatcher.flush();
     cleanup?.();
     cleanup = null;
+    const aborted = controller.signal.aborted || error?.code === 'ABORTED' || error?.name === 'AbortError';
+    for (const tool of assistant.tools || []) {
+      if (tool.status === 'running') {
+        tool.status = 'error';
+        tool.ok = false;
+        tool.summary = aborted ? 'Cancelled.' : 'Interrupted.';
+      }
+    }
     if (error?.partial) {
       if (typeof error.partial.content === 'string' && error.partial.content.length > streamCtx.content.length) {
         streamCtx.content = error.partial.content;
@@ -3781,7 +4667,6 @@ async function generateAssistant(chat) {
         streamCtx.reasoning = error.partial.reasoning;
       }
     }
-    const aborted = controller.signal.aborted || error?.code === 'ABORTED' || error?.name === 'AbortError';
     if (aborted) {
       finalizeStream(chat, assistant, streamCtx, { status: 'stopped' });
       announce('Generation stopped');
@@ -3806,7 +4691,6 @@ async function generateAssistant(chat) {
     }
   }
 }
-
 function stopGeneration() {
   const ctx = state.streaming;
   if (!ctx) return;
@@ -3840,7 +4724,7 @@ async function regenerateLast() {
   await generateAssistant(chat);
 }
 
-async function sendUserMessage(text) {
+async function sendUserMessage(text, { images = [] } = {}) {
   let chat = currentChat();
   let created = false;
   if (!chat) {
@@ -3853,13 +4737,28 @@ async function sendUserMessage(text) {
     chat.archived = false;
     toast('This chat was restored from the archive so you can continue it.', { type: 'info' });
   }
+  const attached = Array.isArray(images)
+    ? images.slice(0, MAX_IMAGES_PER_MESSAGE).map((image) => ({ ...image }))
+    : [];
   if (chat.messages.length === 0) {
-    chat.title = deriveTitle(text);
+    chat.title = text
+      ? deriveTitle(text)
+      : attached.length
+        ? truncate(`Image: ${attached[0].name || 'shared image'}`, 52)
+        : 'New chat';
   }
-  const userMessage = { id: createId('msg'), role: 'user', content: text, createdAt: Date.now() };
+  const userMessage = {
+    id: createId('msg'),
+    role: 'user',
+    content: text,
+    createdAt: Date.now(),
+    ...(attached.length ? { images: attached } : {}),
+  };
   chat.messages.push(userMessage);
   chat.updatedAt = Date.now();
   els.composerInput.value = '';
+  state.pendingImages = [];
+  renderComposerAttachments();
   autoGrowComposer();
   state.stickToBottom = true;
   if (created) syncFolders();
@@ -3875,7 +4774,8 @@ function handleComposerSubmit(event) {
   event.preventDefault();
   if (state.streaming) return;
   const text = els.composerInput.value.trim();
-  if (!text) {
+  const images = state.pendingImages.slice();
+  if (!text && images.length === 0) {
     updateComposerState();
     return;
   }
@@ -3884,7 +4784,7 @@ function handleComposerSubmit(event) {
     openDrawer('models', { focusSearch: true });
     return;
   }
-  sendUserMessage(text).catch((error) => {
+  sendUserMessage(text, { images }).catch((error) => {
     toast(error?.message || 'Could not send the message.', { type: 'error', title: 'Send failed' });
   });
 }
@@ -3934,6 +4834,18 @@ async function handleMessagesClick(event) {
   const target = event.target.closest('[data-action]');
   if (!target || !els.messages.contains(target)) return;
   const action = target.dataset.action;
+
+  if (action === 'open-image') {
+    const article = target.closest('.message');
+    const chat = currentChat();
+    if (!article || !chat) return;
+    const message = chat.messages.find((item) => item.id === article.dataset.messageId);
+    const image = Array.isArray(message?.images)
+      ? message.images.find((item) => item.id === target.dataset.imageId)
+      : null;
+    if (image) openImageModal(image);
+    return;
+  }
 
   if (action === 'copy-code') {
     const block = target.closest('.code-block');
@@ -4087,6 +4999,7 @@ function renderAll() {
   renderPresetsList();
   renderEndpointsList();
   renderModelsPanel();
+  syncToolsPanel();
   updateComposerState();
   syncOverlayDom();
 }
@@ -4206,7 +5119,7 @@ function bindEvents() {
     }
     els.composerInput.value = prompt;
     autoGrowComposer();
-    sendUserMessage(prompt).catch((error) => {
+    sendUserMessage(prompt, { images: state.pendingImages.slice() }).catch((error) => {
       toast(error?.message || 'Could not send the suggestion.', { type: 'error', title: 'Send failed' });
     });
   });
@@ -4215,6 +5128,7 @@ function bindEvents() {
     openEndpointModal();
   });
   els.welcomeOpenModels.addEventListener('click', () => openDrawer('models', { focusSearch: true }));
+  els.welcomeTools.addEventListener('click', () => openDrawer('tools'));
   els.welcomeShortcuts.addEventListener('click', openShortcutsModal);
   els.welcomeAlert.addEventListener('click', (event) => {
     const button = event.target.closest('[data-welcome-action]');
@@ -4255,9 +5169,46 @@ function bindEvents() {
       if (event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       if (state.streaming) return;
-      if (!els.composerInput.value.trim()) return;
+      if (!els.composerInput.value.trim() && state.pendingImages.length === 0) return;
       els.composerForm.requestSubmit();
     }
+  });
+  els.composerInput.addEventListener('paste', (event) => {
+    const files = clipboardImageFiles(event);
+    if (files.length) {
+      event.preventDefault();
+      addPendingImages(files);
+    }
+  });
+  els.composerForm.addEventListener('dragover', (event) => {
+    if (!Array.from(event.dataTransfer?.types || []).includes('Files')) return;
+    event.preventDefault();
+    els.composerForm.classList.add('is-dragover');
+  });
+  els.composerForm.addEventListener('dragleave', (event) => {
+    if (event.target === els.composerForm || !els.composerForm.contains(event.relatedTarget)) {
+      els.composerForm.classList.remove('is-dragover');
+    }
+  });
+  els.composerForm.addEventListener('drop', (event) => {
+    const files = Array.from(event.dataTransfer?.files || []).filter((file) => file.type.startsWith('image/'));
+    els.composerForm.classList.remove('is-dragover');
+    if (files.length) {
+      event.preventDefault();
+      addPendingImages(files);
+      els.composerInput.focus();
+    }
+  });
+  els.attachImageBtn.addEventListener('click', () => els.imageFileInput.click());
+  els.imageFileInput.addEventListener('change', () => {
+    const files = Array.from(els.imageFileInput.files || []);
+    els.imageFileInput.value = '';
+    if (files.length) addPendingImages(files);
+  });
+  els.composerAttachments.addEventListener('click', (event) => {
+    const removeButton = event.target.closest('[data-action="remove-pending-image"]');
+    if (!removeButton) return;
+    removePendingImage(removeButton.dataset.imageId);
   });
   els.composerModelBtn.addEventListener('click', () => openDrawer('models', { focusSearch: true }));
   els.stopBtn.addEventListener('click', stopGeneration);
@@ -4372,6 +5323,46 @@ function bindEvents() {
     else if (action === 'delete') openDeletePresetModal(presetId);
   });
 
+  // Tools panel
+  els.toolsChatEnabled.addEventListener('change', () => {
+    updateActiveSettings({ toolsEnabled: els.toolsChatEnabled.checked }, { clearPreset: false });
+  });
+  for (const [element, key] of [
+    [els.toolWeatherEnabled, 'weather'],
+    [els.toolSearchEnabled, 'search'],
+    [els.toolBrowseEnabled, 'browse'],
+    [els.toolImageEnabled, 'image'],
+  ]) {
+    element.addEventListener('change', () => {
+      state.ui.tools = normalizeToolSettings({ ...state.ui.tools, [key]: element.checked });
+      savePrefs();
+    });
+  }
+  els.toolsSearchProvider.addEventListener('change', () => {
+    state.ui.tools = normalizeToolSettings({ ...state.ui.tools, searchProvider: els.toolsSearchProvider.value });
+    savePrefs();
+    syncToolsPanel();
+  });
+  els.toolsSearxngUrl.addEventListener('input', () => {
+    state.ui.tools = normalizeToolSettings({ ...state.ui.tools, searxngUrl: els.toolsSearxngUrl.value.trim() });
+    savePrefs();
+  });
+  els.toolsReaderProxy.addEventListener('input', () => {
+    state.ui.tools = normalizeToolSettings({ ...state.ui.tools, readerProxy: els.toolsReaderProxy.value.trim() });
+    savePrefs();
+  });
+  els.toolsImageEndpoint.addEventListener('change', () => {
+    state.ui.tools = normalizeToolSettings({ ...state.ui.tools, imageEndpointId: els.toolsImageEndpoint.value });
+    savePrefs();
+    updateToolsImageHint();
+  });
+  els.toolsImageModel.addEventListener('input', () => {
+    state.ui.tools = normalizeToolSettings({ ...state.ui.tools, imageModel: els.toolsImageModel.value.trim() });
+    savePrefs();
+    updateToolsImageHint();
+  });
+  els.quickImageForm.addEventListener('submit', handleQuickImageSubmit);
+
   // Global
   document.addEventListener('keydown', handleGlobalKeydown);
   window.addEventListener('resize', () => {
@@ -4444,6 +5435,9 @@ async function init() {
   state.ui = loadPrefs();
   state.ui.sidebarOpen = false;
   state.ui.drawerOpen = false;
+  state.ui.tools = normalizeToolSettings(state.ui.tools);
+  state.pendingImages = [];
+  renderComposerAttachments();
   state.collapsedFolders = new Set(state.ui.collapsedFolders || []);
   applyTheme();
   updateShortcutLabels();

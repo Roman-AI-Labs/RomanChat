@@ -837,15 +837,153 @@ function nowMs() {
 /* Chat payloads & non-streaming normalization                                */
 /* -------------------------------------------------------------------------- */
 
-export function buildChatPayload(endpoint, { model, messages = [], settings = {}, stream = true } = {}) {
+function parseToolArguments(value) {
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+/**
+ * Normalize tool calls from either OpenAI-compatible (function.arguments is a
+ * JSON string) or Ollama (function.arguments is an object) responses.
+ */
+export function normalizeToolCalls(rawCalls) {
+  if (!Array.isArray(rawCalls)) return [];
+  const out = [];
+  rawCalls.forEach((call, index) => {
+    if (!call || typeof call !== 'object') return;
+    const fn = call.function && typeof call.function === 'object' ? call.function : call;
+    const name = String(fn.name || call.name || '').trim();
+    if (!name) return;
+    const rawArgs = fn.arguments ?? call.arguments ?? {};
+    let args;
+    if (typeof rawArgs === 'string') args = rawArgs || '{}';
+    else {
+      try {
+        args = JSON.stringify(rawArgs ?? {});
+      } catch {
+        args = '{}';
+      }
+    }
+    out.push({
+      id: String(call.id || `call_${index + 1}`),
+      name,
+      arguments: args,
+    });
+  });
+  return out;
+}
+
+function formatMessageForOpenAI(message) {
+  const role = message.role;
+  if (role === 'tool') {
+    return {
+      role: 'tool',
+      tool_call_id: String(message.tool_call_id || ''),
+      content: contentToText(message.content),
+    };
+  }
+  if (role === 'assistant') {
+    const out = { role: 'assistant', content: contentToText(message.content) };
+    if (Array.isArray(message.tool_calls) && message.tool_calls.length) {
+      out.content = out.content || null;
+      out.tool_calls = message.tool_calls.map((call, index) => {
+        const fn = call.function && typeof call.function === 'object' ? call.function : call;
+        const rawArgs = fn.arguments ?? call.arguments ?? {};
+        return {
+          id: call.id || `call_${index + 1}`,
+          type: 'function',
+          function: {
+            name: String(fn.name || call.name || ''),
+            arguments: typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs ?? {}),
+          },
+        };
+      });
+    }
+    return out;
+  }
+  if (role === 'user') {
+    const text = contentToText(message.content);
+    const images = Array.isArray(message.images)
+      ? message.images.filter((image) => image && (image.dataUrl || image.url))
+      : [];
+    if (!images.length) return { role: 'user', content: text };
+    const parts = [];
+    if (text) parts.push({ type: 'text', text });
+    for (const image of images) {
+      parts.push({ type: 'image_url', image_url: { url: image.dataUrl || image.url } });
+    }
+    return { role: 'user', content: parts };
+  }
+  return { role: role === 'system' ? 'system' : 'user', content: contentToText(message.content) };
+}
+
+function formatMessageForOllama(message) {
+  const role = message.role;
+  if (role === 'tool') {
+    return {
+      role: 'tool',
+      content: contentToText(message.content),
+      ...(message.tool_name ? { tool_name: String(message.tool_name) } : {}),
+    };
+  }
+  if (role === 'assistant') {
+    const out = { role: 'assistant', content: contentToText(message.content) };
+    if (Array.isArray(message.tool_calls) && message.tool_calls.length) {
+      out.tool_calls = message.tool_calls.map((call) => {
+        const fn = call.function && typeof call.function === 'object' ? call.function : call;
+        return {
+          function: {
+            name: String(fn.name || call.name || ''),
+            arguments: parseToolArguments(fn.arguments ?? call.arguments),
+          },
+        };
+      });
+    }
+    return out;
+  }
+  if (role === 'user') {
+    const out = { role: 'user', content: contentToText(message.content) };
+    const images = Array.isArray(message.images) ? message.images : [];
+    if (images.length) {
+      const encoded = images
+        .map((image) => {
+          const source = String(image?.dataUrl || image?.url || '');
+          const comma = source.indexOf(',');
+          return source.startsWith('data:') && comma !== -1 ? source.slice(comma + 1) : source;
+        })
+        .filter(Boolean);
+      if (encoded.length) out.images = encoded;
+    }
+    return out;
+  }
+  return { role: 'system', content: contentToText(message.content) };
+}
+
+export function buildChatPayload(
+  endpoint,
+  { model, messages = [], settings = {}, stream = true, tools = null } = {},
+) {
+  const allowedRoles = ['system', 'user', 'assistant', 'tool'];
+  const isOllama = endpoint?.kind === 'ollama';
   const cleanMessages = messages
-    .filter((message) => message && ['system', 'user', 'assistant'].includes(message.role))
-    .map((message) => ({ role: message.role, content: String(message.content ?? '') }));
+    .filter((message) => message && allowedRoles.includes(message.role))
+    .map((message) => (isOllama ? formatMessageForOllama(message) : formatMessageForOpenAI(message)));
+  const toolSchemas = Array.isArray(tools)
+    ? tools.filter((tool) => tool && tool.type === 'function' && tool.function?.name)
+    : [];
 
   const finite = (value) => typeof value === 'number' && Number.isFinite(value);
   const s = settings || {};
 
-  if (endpoint?.kind === 'ollama') {
+  if (isOllama) {
     const options = {};
     if (finite(s.temperature)) options.temperature = s.temperature;
     if (finite(s.topP)) options.top_p = s.topP;
@@ -857,6 +995,7 @@ export function buildChatPayload(endpoint, { model, messages = [], settings = {}
       stream: Boolean(stream),
     };
     if (Object.keys(options).length) body.options = options;
+    if (toolSchemas.length) body.tools = toolSchemas;
     return body;
   }
 
@@ -868,6 +1007,7 @@ export function buildChatPayload(endpoint, { model, messages = [], settings = {}
   if (finite(s.temperature)) body.temperature = s.temperature;
   if (finite(s.topP)) body.top_p = s.topP;
   if (finite(s.maxTokens) && s.maxTokens > 0) body.max_tokens = Math.round(s.maxTokens);
+  if (toolSchemas.length) body.tools = toolSchemas;
   return body;
 }
 
@@ -922,6 +1062,7 @@ export function extractNonStreamResult(protocol, payload, endpoint = null) {
     const message = payload.message && typeof payload.message === 'object' ? payload.message : {};
     const content = contentToText(message.content ?? payload.response ?? '');
     const reasoning = contentToText(message.thinking ?? message.reasoning ?? '');
+    const toolCalls = normalizeToolCalls(message.tool_calls ?? payload.tool_calls);
     const usage = normalizeUsage({
       prompt_tokens: payload.prompt_eval_count,
       completion_tokens: payload.eval_count,
@@ -929,7 +1070,8 @@ export function extractNonStreamResult(protocol, payload, endpoint = null) {
     return {
       content,
       reasoning,
-      finishReason: payload.done_reason || 'stop',
+      toolCalls,
+      finishReason: payload.done_reason || (toolCalls.length ? 'tool_calls' : 'stop'),
       usage,
       model: payload.model || null,
     };
@@ -948,10 +1090,12 @@ export function extractNonStreamResult(protocol, payload, endpoint = null) {
   const reasoning = contentToText(
     message.reasoning_content ?? message.reasoning ?? message.thinking ?? '',
   );
+  const toolCalls = normalizeToolCalls(message.tool_calls ?? choice.tool_calls);
   return {
     content,
     reasoning,
-    finishReason: choice.finish_reason || 'stop',
+    toolCalls,
+    finishReason: choice.finish_reason || (toolCalls.length ? 'tool_calls' : 'stop'),
     usage: normalizeUsage(payload.usage),
     model: payload.model || null,
   };
@@ -1021,22 +1165,245 @@ function chunkForStream(text, minSize, maxSize) {
   return chunks;
 }
 
+function demoUserInfo(message) {
+  const content = message?.content;
+  if (Array.isArray(content)) {
+    const text = content
+      .map((part) => (typeof part === 'string' ? part : part?.type === 'text' ? part.text || '' : ''))
+      .join(' ')
+      .trim();
+    const imageCount = content.filter((part) => part && typeof part === 'object' && part.type === 'image_url').length;
+    return { text, imageCount };
+  }
+  return { text: String(content ?? '').trim(), imageCount: Array.isArray(message?.images) ? message.images.length : 0 };
+}
+
+function demoExtractLocation(prompt) {
+  let location = '';
+  const patterns = [
+    /\b(?:weather|forecast|temperature|rain|raining|snow|snowing|humidity|wind|storm)\b[^?]*?\b(?:in|for|at|of)\s+([^?]+)/i,
+    /\b(?:in|for|at)\s+([A-Z][A-Za-zÀ-ÿ.'-]+(?:\s+[A-Z][A-Za-zÀ-ÿ.'-]+){0,3})/,
+  ];
+  for (const pattern of patterns) {
+    const match = pattern.exec(prompt);
+    if (!match) continue;
+    location = match[1];
+    break;
+  }
+  if (!location) return '';
+  location = location
+    .split(/\s+(?:and|but|so|while|with)\s+/i)[0]
+    .replace(/\b(?:today|tonight|tomorrow|this weekend|this week|right now|now|currently|please|thanks|thank you)\b.*$/i, '')
+    .replace(/^[\s,]+|[\s,.;:!?]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!location || /^(the\s+)?(weather|forecast|temperature|it|there|here|my area)$/i.test(location)) return '';
+  return location.slice(0, 80);
+}
+
+function demoWeatherIntent(prompt) {
+  return (
+    /\b(weather|forecast|temperature|raining|rain|snowing|snow|humidity|wind|storm|umbrella)\b/i.test(prompt) &&
+    !/\b(javascript|typescript|python|code|function|regex|sql|programming|hot reload)\b/i.test(prompt)
+  );
+}
+
+function demoImageIntent(prompt) {
+  return (
+    /\b(generate|create|draw|paint|make|design|render|illustrate|show)\b[\s\S]{0,50}\b(image|picture|illustration|artwork|drawing|painting|poster|logo|wallpaper|scene)\b/i.test(
+      prompt,
+    ) || /\b(draw|paint|illustrate)\s+(me\s+)?(a|an|the|some)?\s*\w+/i.test(prompt)
+  );
+}
+
+function demoCleanImagePrompt(prompt) {
+  let value = String(prompt || '')
+    .replace(/[?.!]+$/g, '')
+    .trim();
+  value = value.replace(
+    /^(please\s+)?(can you\s+|could you\s+|would you\s+)?(generate|create|draw|paint|make|design|render|illustrate|show me)\s+(me\s+)?(?:(?:a|an|the)\s+)?(?:[\w-]+\s+){0,3}(image|picture|illustration|artwork|drawing|painting|poster|logo|wallpaper|scene)\s*(of|showing|depicting|with|for)?\s*/i,
+    '',
+  );
+  value = value.replace(/^(please\s+)?(draw|paint|illustrate|sketch)\s+(me\s+)?(an?\s+|the\s+)?/i, '');
+  value = value.trim();
+  return (value || String(prompt || '').trim()).slice(0, 400);
+}
+
+function demoImageAspect(prompt) {
+  const lower = prompt.toLowerCase();
+  if (/\b(portrait|vertical|tall|phone wallpaper|book cover|poster)\b/.test(lower)) return 'portrait';
+  if (/\b(landscape|wide|banner|panorama|desktop wallpaper|widescreen)\b/.test(lower)) return 'landscape';
+  return 'square';
+}
+
+function demoImageStyle(prompt) {
+  const lower = prompt.toLowerCase();
+  if (/watercolou?r/.test(lower)) return 'watercolor';
+  if (/pixel\s*art/.test(lower)) return 'pixel art';
+  if (/oil painting/.test(lower)) return 'oil painting';
+  if (/line art|sketch/.test(lower)) return 'line art';
+  if (/cinematic/.test(lower)) return 'cinematic';
+  if (/anime|manga/.test(lower)) return 'anime';
+  if (/3d\s*render/.test(lower)) return '3D render';
+  if (/minimalist|minimal/.test(lower)) return 'minimalist';
+  return '';
+}
+
+function demoCleanSearchQuery(prompt) {
+  let value = String(prompt || '').replace(/[?.!]+$/g, '').trim();
+  const patterns = [
+    /^(please\s+)?(can you\s+|could you\s+)?(search the web for|search for|search|look up|lookup|google|browse for|browse|find information about|find info on|find out about|find)\s+/i,
+    /^(tell me about|what is|what are|who is|who was|latest news on|latest news about|latest on|news about|news on)\s+/i,
+    /\s+(on the web|online|on the internet)$/i,
+  ];
+  for (const pattern of patterns) value = value.replace(pattern, '').trim();
+  value = value.replace(/\s+and\s+(?:summari[sz]e|tell me|explain|give me|let me know|show me)\b.*$/i, '').trim();
+  return (value || String(prompt || '').trim()).slice(0, 200);
+}
+
+function chooseDemoToolCall(prompt, availableTools) {
+  const lower = prompt.toLowerCase();
+
+  if (availableTools.has('generate_image') && demoImageIntent(prompt)) {
+    const args = { prompt: demoCleanImagePrompt(prompt), aspect: demoImageAspect(prompt) };
+    const style = demoImageStyle(prompt);
+    if (style) args.style = style;
+    return { name: 'generate_image', arguments: args };
+  }
+
+  const urlMatch = /(https?:\/\/[^\s<>"')]+)/i.exec(prompt);
+  if (
+    urlMatch &&
+    availableTools.has('fetch_url') &&
+    (/\b(read|summari[sz]e|browse|open|visit|fetch|check|what|tell me|explain|look at|review|does this say)\b/i.test(lower) ||
+      prompt.trim().startsWith(urlMatch[1]))
+  ) {
+    return { name: 'fetch_url', arguments: { url: urlMatch[1].replace(/[.,;:!?]+$/, '') } };
+  }
+
+  if (availableTools.has('get_weather') && demoWeatherIntent(prompt)) {
+    const location = demoExtractLocation(prompt);
+    if (location) {
+      const args = { location };
+      if (/\b(fahrenheit|imperial|°f)\b/i.test(lower)) args.units = 'imperial';
+      return { name: 'get_weather', arguments: args };
+    }
+    return null;
+  }
+
+  if (
+    availableTools.has('web_search') &&
+    /\b(search|look\s*up|lookup|google|browse|web|latest|news|current events|who is|who was|what is|what are|tell me about|find information|find info|research)\b/i.test(
+      lower,
+    )
+  ) {
+    return { name: 'web_search', arguments: { query: demoCleanSearchQuery(prompt), max_results: 5 } };
+  }
+  return null;
+}
+
+function demoSummarizeToolResults(toolMessages, prompt) {
+  const parts = [];
+  let hasImage = false;
+  let hadError = false;
+  for (const message of toolMessages) {
+    const raw = String(message?.content ?? '').trim();
+    if (!raw) continue;
+    if (/^Tool error/i.test(raw)) hadError = true;
+    if (/displayed to the user/i.test(raw) && /(image generated|local illustration)/i.test(raw)) {
+      hasImage = true;
+      parts.push(`**Image generation:** ${truncateDemoText(raw, 500)}`);
+    } else {
+      parts.push(truncateDemoText(raw, 2600));
+    }
+  }
+  const intro = hadError
+    ? 'I tried the available browser tools, but something went wrong:'
+    : parts.length > 1
+      ? 'I used the available browser tools and gathered these results:'
+      : 'I used an available browser tool and got this result:';
+  let content = `${intro}\n\n${parts.join('\n\n---\n\n')}`;
+  if (hasImage) content += '\n\nThe generated image is shown below.';
+  content +=
+    '\n\n*Demo agent note: the offline demo model chose and called these tools itself. The results above came from the connected browser-side tools.*';
+  if (!parts.length) {
+    content = `The tool returned no usable output for "${truncateDemoText(prompt, 80)}".\n\n${demoNote()}`;
+  }
+  return content;
+}
+
+function truncateDemoText(text, max) {
+  const value = String(text ?? '');
+  return value.length > max ? `${value.slice(0, max - 1).trimEnd()}…` : value;
+}
+
 /**
  * Build a deterministic, offline mock answer. This is intentionally a small
- * set of useful templates rather than a pretend LLM.
+ * set of useful templates rather than a pretend LLM. When tools are supplied,
+ * the demo acts as a tiny agent: it requests weather/search/browse/image tools
+ * and summarizes their real results on the follow-up call.
  */
-export function buildDemoReply({ model = 'atlas-8b', messages = [] } = {}) {
-  const lastUser = [...messages].reverse().find((message) => message.role === 'user');
-  const prompt = String(lastUser?.content || '').trim();
+export function buildDemoReply({ model = 'atlas-8b', messages = [], tools = [] } = {}) {
+  const availableTools = new Set(
+    (Array.isArray(tools) ? tools : [])
+      .map((tool) => tool?.function?.name || tool?.name)
+      .filter(Boolean),
+  );
+  let lastUserIndex = -1;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    if (messages[index]?.role === 'user') {
+      lastUserIndex = index;
+      break;
+    }
+  }
+  const lastUser = lastUserIndex >= 0 ? messages[lastUserIndex] : null;
+  const userInfo = demoUserInfo(lastUser);
+  const prompt = userInfo.text;
   const lower = prompt.toLowerCase();
   const lowerModel = String(model || '').toLowerCase();
   const topic = describeTopic(prompt);
   const wantsThinking = lowerModel.includes('think');
+  const toolMessages = messages.slice(lastUserIndex + 1).filter((message) => message?.role === 'tool');
+
+  if (toolMessages.length > 0) {
+    const content = demoSummarizeToolResults(toolMessages, prompt);
+    const reasoning = wantsThinking
+      ? 'The tool results are back. I should present them clearly, keep any errors visible, and point out that the image (if one was generated) is displayed below the answer.'
+      : '';
+    return { content, reasoning, toolCalls: [] };
+  }
+
+  if (availableTools.size > 0) {
+    const call = chooseDemoToolCall(prompt, availableTools);
+    if (call) {
+      const reasoning = wantsThinking
+        ? `The user is asking for something that needs live or generated data. I should call the ${call.name} tool first instead of guessing, then answer from its result.`
+        : '';
+      return {
+        content: '',
+        reasoning,
+        toolCalls: [{ id: 'call_demo_1', name: call.name, arguments: JSON.stringify(call.arguments) }],
+      };
+    }
+    if (availableTools.has('get_weather') && demoWeatherIntent(prompt) && !demoExtractLocation(prompt)) {
+      const content = `Which city or place should I check the weather for? For example: “What's the weather in Rome?”\n\n${demoNote()}`;
+      const reasoning = wantsThinking ? 'The weather tool needs a location, and the user did not name one, so I should ask a brief clarifying question.' : '';
+      return { content, reasoning, toolCalls: [] };
+    }
+  }
 
   let content = '';
   let reasoning = '';
 
-  if (/^(hi|hello|hey|salve|hola|yo|good\s+(morning|afternoon|evening))\b[!.?\s]*$/i.test(prompt)) {
+  if (userInfo.imageCount > 0 && (!prompt || /\b(describe|see|look|analy[sz]e|read|ocr|text|picture|photo|screenshot|image)\b/i.test(lower))) {
+    content = [
+      `I received **${userInfo.imageCount} image${userInfo.imageCount === 1 ? '' : 's'}** with your message.`,
+      '',
+      'The image reached RomanChat and was included in the request correctly. The offline demo endpoint is a text-only mock, so it cannot inspect pixels — switch to a vision-capable model on a real endpoint (for example a multimodal model on Ollama, OpenRouter, or DeepInfra) to ask about the actual picture.',
+      '',
+      'You can click the image thumbnail in your message to open it full size.',
+    ].join('\n');
+  } else if (/^(hi|hello|hey|salve|hola|yo|good\s+(morning|afternoon|evening))\b[!.?\s]*$/i.test(prompt)) {
     content = [
       'Salve! Welcome to **RomanChat**.',
       '',
@@ -1287,6 +1654,10 @@ export function buildDemoReply({ model = 'atlas-8b', messages = [] } = {}) {
     ].join('\n');
   }
 
+  if (userInfo.imageCount > 0 && !content.startsWith('I received **')) {
+    content = `> **Image received:** ${userInfo.imageCount} image${userInfo.imageCount === 1 ? '' : 's'} arrived with this message. The offline demo cannot inspect pixels, but the image was included in the request correctly.\n\n${content}`;
+  }
+
   content += demoNote();
 
   if (wantsThinking) {
@@ -1297,13 +1668,14 @@ export function buildDemoReply({ model = 'atlas-8b', messages = [] } = {}) {
     ].join('\n');
   }
 
-  return { content, reasoning };
+  return { content, reasoning, toolCalls: [] };
 }
 
 function createDemoJsonResponse(payload) {
   const reply = buildDemoReply(payload);
-  const promptTokens = estimateTokens((payload.messages || []).map((m) => m.content).join('\n'));
-  const completionTokens = estimateTokens(reply.content + reply.reasoning);
+  const toolCalls = Array.isArray(reply.toolCalls) ? reply.toolCalls : [];
+  const promptTokens = estimateTokens((payload.messages || []).map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content || ''))).join('\n'));
+  const completionTokens = estimateTokens(reply.content + reply.reasoning + JSON.stringify(toolCalls));
   const body = {
     id: 'chatcmpl-demo',
     object: 'chat.completion',
@@ -1314,10 +1686,19 @@ function createDemoJsonResponse(payload) {
         index: 0,
         message: {
           role: 'assistant',
-          content: reply.content,
+          content: reply.content || (toolCalls.length ? null : ''),
           ...(reply.reasoning ? { reasoning_content: reply.reasoning } : {}),
+          ...(toolCalls.length
+            ? {
+                tool_calls: toolCalls.map((call, index) => ({
+                  id: call.id || `call_demo_${index + 1}`,
+                  type: 'function',
+                  function: { name: call.name, arguments: call.arguments },
+                })),
+              }
+            : {}),
         },
-        finish_reason: 'stop',
+        finish_reason: toolCalls.length ? 'tool_calls' : 'stop',
       },
     ],
     usage: {
@@ -1334,11 +1715,42 @@ function createDemoJsonResponse(payload) {
 
 function createDemoStreamResponse(payload, { chunkDelayMs = 16 } = {}) {
   const reply = buildDemoReply(payload);
+  const toolCalls = Array.isArray(reply.toolCalls) ? reply.toolCalls : [];
   const encoder = new TextEncoder();
   const reasoningChunks = chunkForStream(reply.reasoning, 12, 20);
   const contentChunks = chunkForStream(reply.content, 5, 11);
-  const promptTokens = estimateTokens((payload.messages || []).map((m) => m.content).join('\n'));
-  const completionTokens = estimateTokens(reply.content + reply.reasoning);
+  const toolEvents = [];
+  toolCalls.forEach((call, callIndex) => {
+    const id = call.id || `call_demo_${callIndex + 1}`;
+    const args = String(call.arguments || '{}');
+    const pieces = chunkForStream(args, 6, 14);
+    if (!pieces.length) pieces.push('');
+    toolEvents.push({
+      index: callIndex,
+      delta: {
+        tool_calls: [
+          {
+            index: callIndex,
+            id,
+            type: 'function',
+            function: { name: call.name, arguments: pieces[0] },
+          },
+        ],
+      },
+    });
+    for (let pieceIndex = 1; pieceIndex < pieces.length; pieceIndex++) {
+      toolEvents.push({
+        index: callIndex,
+        delta: {
+          tool_calls: [{ index: callIndex, function: { arguments: pieces[pieceIndex] } }],
+        },
+      });
+    }
+  });
+  const promptTokens = estimateTokens(
+    (payload.messages || []).map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content || ''))).join('\n'),
+  );
+  const completionTokens = estimateTokens(reply.content + reply.reasoning + JSON.stringify(toolCalls));
   const usage = {
     prompt_tokens: promptTokens,
     completion_tokens: completionTokens,
@@ -1392,9 +1804,24 @@ function createDemoStreamResponse(payload, { chunkDelayMs = 16 } = {}) {
             schedule(reasoningDelay, step);
             return;
           }
-          phase = 'content';
+          phase = toolCalls.length ? 'tool_calls' : 'content';
           index = 0;
           schedule(reasoningGap, step);
+          return;
+        }
+        if (phase === 'tool_calls') {
+          if (index < toolEvents.length) {
+            send({
+              id: 'chatcmpl-demo',
+              object: 'chat.completion.chunk',
+              model: payload.model,
+              choices: [{ index: 0, delta: toolEvents[index++].delta, finish_reason: null }],
+            });
+            schedule(stepDelay, step);
+            return;
+          }
+          phase = 'done';
+          schedule(stepDelay, step);
           return;
         }
         if (phase === 'content') {
@@ -1416,7 +1843,7 @@ function createDemoStreamResponse(payload, { chunkDelayMs = 16 } = {}) {
           id: 'chatcmpl-demo',
           object: 'chat.completion.chunk',
           model: payload.model,
-          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          choices: [{ index: 0, delta: {}, finish_reason: toolCalls.length ? 'tool_calls' : 'stop' }],
           usage,
         });
         send('[DONE]');
@@ -1449,11 +1876,11 @@ function createDemoStreamResponse(payload, { chunkDelayMs = 16 } = {}) {
  */
 export async function performChatRequest(
   endpoint,
-  { model, messages = [], settings = {}, stream = true } = {},
+  { model, messages = [], settings = {}, stream = true, tools = null } = {},
   { signal = null, timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl = globalThis.fetch, demoChunkDelayMs = undefined } = {},
 ) {
   const protocol = endpoint?.kind === 'ollama' ? 'ollama' : 'openai';
-  const payload = buildChatPayload(endpoint, { model, messages, settings, stream });
+  const payload = buildChatPayload(endpoint, { model, messages, settings, stream, tools });
 
   if (isDemoEndpoint(endpoint)) {
     const response = stream

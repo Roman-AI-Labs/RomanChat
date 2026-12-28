@@ -42,6 +42,19 @@ import {
   readChatStream,
 } from './src/stream.js';
 import {
+  buildReaderProxyUrl,
+  executeTool,
+  fetchUrl,
+  generateImage,
+  generateLocalIllustration,
+  getToolSchemas,
+  getWeather,
+  htmlToReadableText,
+  normalizeToolSettings,
+  validatePublicUrl,
+  webSearch,
+} from './src/tools.js';
+import {
   escapeHtml,
   extractThinking,
   renderMarkdown,
@@ -434,7 +447,7 @@ test('buildChatPayload maps parameters for Ollama and OpenAI-compatible APIs', (
   const messages = [
     { role: 'system', content: 'Be brief.' },
     { role: 'user', content: 'Hi' },
-    { role: 'tool', content: 'ignored' },
+    { role: 'unknown-role', content: 'ignored' },
   ];
   const ollama = buildChatPayload({ kind: 'ollama' }, { model: 'qwen3', messages, settings, stream: true });
   assert.equal(ollama.model, 'qwen3');
@@ -1108,3 +1121,460 @@ function createFakeLocalStorage() {
     removeItem: (key) => data.delete(key),
   };
 }
+
+/* -------------------------------------------------------------------------- */
+/* Tools, multimodal payloads, tool calling & image generation                */
+/* -------------------------------------------------------------------------- */
+
+test('normalizeToolSettings and getToolSchemas expose only enabled tools', () => {
+  const defaults = normalizeToolSettings({});
+  assert.equal(defaults.weather, true);
+  assert.equal(defaults.search, true);
+  assert.equal(defaults.browse, true);
+  assert.equal(defaults.image, true);
+  assert.equal(defaults.searchProvider, 'builtin');
+  assert.equal(defaults.readerProxy, 'https://r.jina.ai/');
+
+  const custom = normalizeToolSettings({ weather: false, image: false, searchProvider: 'searxng', searxngUrl: ' https://searx.example ', readerProxy: '', imageEndpointId: 'local', imageModel: ' flux ' });
+  assert.equal(custom.weather, false);
+  assert.equal(custom.image, false);
+  assert.equal(custom.searchProvider, 'searxng');
+  assert.equal(custom.searxngUrl, 'https://searx.example');
+  assert.equal(custom.readerProxy, '');
+  assert.equal(custom.imageEndpointId, 'local');
+  assert.equal(custom.imageModel, 'flux');
+
+  assert.deepEqual(getToolSchemas({}).map((tool) => tool.function.name), ['get_weather', 'web_search', 'fetch_url', 'generate_image']);
+  assert.deepEqual(getToolSchemas({ weather: false, search: true, browse: false, image: false }).map((tool) => tool.function.name), ['web_search']);
+  const weather = getToolSchemas({}).find((tool) => tool.function.name === 'get_weather');
+  assert.deepEqual(weather.function.parameters.required, ['location']);
+});
+
+test('validatePublicUrl blocks private/local targets and allows public URLs', () => {
+  assert.equal(validatePublicUrl('https://example.com/page').ok, true);
+  assert.equal(validatePublicUrl('http://example.com').ok, true);
+  for (const blocked of [
+    'http://localhost:8090/',
+    'http://127.0.0.1:11434/api/tags',
+    'http://10.0.0.5/',
+    'http://192.168.1.1/',
+    'http://172.16.0.1/',
+    'http://169.254.169.254/latest/meta-data',
+    'http://100.64.0.1/',
+    'http://[::1]:8080/',
+    'http://router.local/',
+    'file:///etc/passwd',
+    'javascript:alert(1)',
+    'https://user:pass@example.com/',
+  ]) {
+    assert.equal(validatePublicUrl(blocked).ok, false, blocked);
+  }
+  assert.equal(buildReaderProxyUrl('https://r.jina.ai/', 'https://example.com/a'), 'https://r.jina.ai/https://example.com/a');
+  assert.equal(buildReaderProxyUrl('https://reader.example/?url={url}', 'https://example.com/a'), 'https://reader.example/?url=https://example.com/a');
+});
+
+test('htmlToReadableText extracts titles and strips scripts, styles and markup', () => {
+  const readable = htmlToReadableText(
+    '<html><head><title>Test &amp; Demo</title><style>.x{color:red}</style></head><body><script>steal()</script><h1>Hello</h1><p>World <b>bold</b></p><!-- secret --></body></html>',
+    500,
+  );
+  assert.equal(readable.title, 'Test & Demo');
+  assert.ok(readable.text.includes('Hello'));
+  assert.ok(readable.text.includes('World bold'));
+  assert.ok(!readable.text.includes('steal()'));
+  assert.ok(!readable.text.includes('color:red'));
+  assert.ok(!readable.text.includes('secret'));
+  assert.equal(readable.truncated, false);
+  assert.equal(htmlToReadableText('<p>abcdefghij</p>', 5).truncated, true);
+});
+
+test('getWeather normalizes Open-Meteo geocoding and forecast responses', async () => {
+  const calls = [];
+  const fakeFetch = async (url) => {
+    calls.push(url);
+    if (url.includes('geocoding-api.open-meteo.com')) {
+      return new Response(JSON.stringify({ results: [{ name: 'Rome', admin1: 'Lazio', country: 'Italy', latitude: 41.89, longitude: 12.51 }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(
+      JSON.stringify({
+        current: { temperature_2m: 14.2, apparent_temperature: 13.1, relative_humidity_2m: 62, wind_speed_10m: 8.4, precipitation: 0, weather_code: 2 },
+        daily: { time: ['2026-12-28', '2026-12-29'], weather_code: [2, 61], temperature_2m_min: [8, 7], temperature_2m_max: [16, 14], precipitation_probability_max: [10, 70] },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  };
+  const metric = await getWeather({ location: 'Rome' }, { fetchImpl: fakeFetch });
+  assert.equal(metric.ok, true);
+  assert.match(metric.text, /Weather for Rome, Lazio, Italy/);
+  assert.match(metric.text, /14\.2°C/);
+  assert.match(metric.text, /partly cloudy/i);
+  assert.match(metric.text, /2026-12-29: slight rain, 7°C to 14°C, precipitation chance 70%/);
+  assert.equal(calls.length, 2);
+  assert.ok(!calls[1].includes('temperature_unit'));
+
+  const imperial = await getWeather({ location: 'Rome', units: 'imperial' }, { fetchImpl: fakeFetch });
+  assert.equal(imperial.ok, true);
+  assert.ok(calls[3].includes('temperature_unit=fahrenheit'));
+  assert.match(imperial.text, /14\.2°F/);
+
+  const missing = await getWeather({ location: 'Nowhereville' }, {
+    fetchImpl: async () => new Response(JSON.stringify({ results: [] }), { status: 200 }),
+  });
+  assert.equal(missing.ok, false);
+  assert.match(missing.error, /No place named/);
+
+  const empty = await getWeather({ location: '' }, { fetchImpl: fakeFetch });
+  assert.equal(empty.ok, false);
+});
+
+test('webSearch combines DuckDuckGo and Wikipedia, and supports SearXNG with fallback', async () => {
+  const builtinFetch = async (url) => {
+    if (url.includes('duckduckgo.com')) {
+      return new Response(JSON.stringify({ Heading: 'Aqueduct', AbstractText: 'A conduit for water.', AbstractURL: 'https://example.org/aqueduct', RelatedTopics: [{ Text: 'Roman aqueduct - Ancient water supply', FirstURL: 'https://example.org/roman' }] }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ query: { search: [{ title: 'Roman aqueduct', snippet: '<span class="searchmatch">Ancient</span> aqueducts carried water.' }] } }), { status: 200 });
+  };
+  const builtin = await webSearch({ query: 'Roman aqueducts', max_results: 5 }, { fetchImpl: builtinFetch });
+  assert.equal(builtin.ok, true);
+  assert.match(builtin.text, /A conduit for water\./);
+  assert.match(builtin.text, /Roman aqueduct \[Wikipedia\]/);
+  assert.match(builtin.text, /Ancient aqueducts carried water\./);
+  assert.ok(!builtin.text.includes('<span'));
+  assert.ok(builtin.sources.length >= 2);
+
+  const searxCalls = [];
+  const searxFetch = async (url) => {
+    searxCalls.push(url);
+    return new Response(JSON.stringify({ results: [{ title: 'SearX result', url: 'https://example.net/x', content: 'From SearXNG' }] }), { status: 200 });
+  };
+  const searx = await webSearch({ query: 'roman roads' }, { fetchImpl: searxFetch, settings: { searchProvider: 'searxng', searxngUrl: 'https://searx.example' } });
+  assert.equal(searx.ok, true);
+  assert.match(searx.text, /SearX result/);
+  assert.ok(searxCalls[0].startsWith('https://searx.example/search?'));
+  assert.ok(searxCalls[0].includes('format=json'));
+
+  const fallback = await webSearch({ query: 'Roman aqueducts' }, {
+    fetchImpl: async (url) => {
+      if (url.includes('searx.example')) throw new TypeError('Failed to fetch');
+      return builtinFetch(url);
+    },
+    settings: { searchProvider: 'searxng', searxngUrl: 'https://searx.example' },
+  });
+  assert.equal(fallback.ok, true);
+  assert.match(fallback.text, /SearXNG failed/);
+  assert.match(fallback.text, /A conduit for water/);
+});
+
+test('fetchUrl reads direct pages, falls back to a reader proxy, and blocks private URLs', async () => {
+  const directFetch = async (url, options) => {
+    assert.ok(options.signal);
+    return new Response('<html><head><title>Direct Page</title></head><body><script>bad()</script><p>Hello <b>world</b></p></body></html>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+  };
+  const direct = await fetchUrl({ url: 'https://example.com/page' }, { fetchImpl: directFetch });
+  assert.equal(direct.ok, true);
+  assert.match(direct.text, /Page: Direct Page/);
+  assert.match(direct.text, /Fetched via: direct browser fetch/);
+  assert.match(direct.text, /Hello world/);
+  assert.ok(!direct.text.includes('bad()'));
+
+  const proxyCalls = [];
+  const proxyFetch = async (url) => {
+    proxyCalls.push(url);
+    if (url.startsWith('https://example.com')) throw new TypeError('Failed to fetch');
+    return new Response('Title: Proxied Page\n\nURL Source: https://example.com/blocked\n\nMarkdown Content:\nReadable body text', { status: 200, headers: { 'Content-Type': 'text/plain' } });
+  };
+  const proxied = await fetchUrl({ url: 'https://example.com/blocked' }, { fetchImpl: proxyFetch });
+  assert.equal(proxied.ok, true);
+  assert.equal(proxyCalls[1], 'https://r.jina.ai/https://example.com/blocked');
+  assert.match(proxied.text, /Fetched via: reader proxy/);
+  assert.match(proxied.text, /Readable body text/);
+
+  const noProxy = await fetchUrl({ url: 'https://example.com/blocked' }, { fetchImpl: proxyFetch, settings: { readerProxy: '' } });
+  assert.equal(noProxy.ok, false);
+  assert.match(noProxy.error, /Direct fetch|Network or CORS/i);
+
+  let called = false;
+  const privateResult = await fetchUrl({ url: 'http://127.0.0.1:8090/' }, { fetchImpl: async () => { called = true; return new Response('x'); } });
+  assert.equal(privateResult.ok, false);
+  assert.equal(called, false);
+  assert.match(privateResult.error, /private-network/i);
+});
+
+test('generateLocalIllustration produces deterministic safe SVG data URLs in all aspects', () => {
+  const landscape = generateLocalIllustration('A Roman temple at sunset', 'landscape');
+  assert.equal(landscape.ok, true);
+  assert.ok(landscape.image.dataUrl.startsWith('data:image/svg+xml;base64,'));
+  const svg = Buffer.from(landscape.image.dataUrl.split(',')[1], 'base64').toString('utf8');
+  assert.ok(svg.startsWith('<svg '));
+  assert.ok(svg.includes('width="1024" height="640"'));
+  assert.ok(!/<script/i.test(svg));
+  assert.ok(!svg.includes('Roman temple'));
+  assert.equal(landscape.image.local, true);
+  assert.equal(landscape.image.width, 1024);
+  assert.equal(landscape.image.height, 640);
+
+  const again = generateLocalIllustration('A Roman temple at sunset', 'landscape');
+  assert.equal(again.image.dataUrl, landscape.image.dataUrl);
+
+  const portrait = generateLocalIllustration('Neon city skyline at night', 'portrait');
+  assert.equal(portrait.image.width, 768);
+  assert.equal(portrait.image.height, 1024);
+  const square = generateLocalIllustration('A quiet forest lake', 'square');
+  assert.equal(square.image.width, 1024);
+  assert.equal(square.image.height, 1024);
+});
+
+test('generateImage calls an OpenAI-compatible /images/generations endpoint and reports errors', async () => {
+  const endpoint = {
+    id: 'ep_img',
+    name: 'Image API',
+    kind: 'openai',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'secret',
+    defaultHeaders: { 'X-Title': 'RomanChat' },
+    enabled: true,
+  };
+  const calls = [];
+  const fakeFetch = async (url, options) => {
+    calls.push({ url, options });
+    return new Response(JSON.stringify({ data: [{ b64_json: 'aGVsbG8=' }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  const result = await generateImage(
+    { prompt: 'a red fox in snow', aspect: 'landscape' },
+    { endpoint, endpoints: [endpoint], toolSettings: { imageEndpointId: 'ep_img', imageModel: 'flux-test' }, fetchImpl: fakeFetch },
+  );
+  assert.equal(result.ok, true);
+  assert.equal(result.image.dataUrl, 'data:image/png;base64,aGVsbG8=');
+  assert.equal(result.image.provider, 'Image API');
+  assert.equal(result.image.model, 'flux-test');
+  assert.equal(result.image.local, false);
+  assert.equal(calls[0].url, 'https://api.example.com/v1/images/generations');
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer secret');
+  const body = JSON.parse(calls[0].options.body);
+  assert.equal(body.model, 'flux-test');
+  assert.equal(body.size, '1792x1024');
+  assert.equal(body.n, 1);
+  assert.match(body.prompt, /a red fox in snow/);
+
+  const denied = await generateImage(
+    { prompt: 'fox' },
+    {
+      endpoint,
+      endpoints: [endpoint],
+      toolSettings: { imageEndpointId: 'ep_img', imageModel: 'flux-test' },
+      fetchImpl: async () => new Response(JSON.stringify({ error: { message: 'Invalid key' } }), { status: 401 }),
+    },
+  );
+  assert.equal(denied.ok, false);
+  assert.match(denied.error, /Authentication failed \(401\)/);
+
+  const ollama = { id: 'ep_o', name: 'Ollama', kind: 'ollama', baseUrl: 'http://localhost:11434', enabled: true };
+  const notSupported = await generateImage(
+    { prompt: 'fox' },
+    { endpoint: ollama, endpoints: [ollama], toolSettings: { imageEndpointId: 'ep_o', imageModel: 'x' }, fetchImpl: fakeFetch },
+  );
+  assert.equal(notSupported.ok, false);
+  assert.match(notSupported.error, /Ollama endpoints cannot generate images/);
+
+  const unknown = await executeTool('does_not_exist', {}, {});
+  assert.equal(unknown.ok, false);
+  assert.match(unknown.error, /Unknown tool/);
+});
+
+test('buildChatPayload formats image parts, tool calls and tools for OpenAI and Ollama', () => {
+  const schema = getToolSchemas({ weather: true, search: false, browse: false, image: false });
+  const messages = [
+    { role: 'system', content: 'Be helpful.' },
+    { role: 'user', content: 'What is in this picture?', images: [{ dataUrl: 'data:image/png;base64,AAAA' }] },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'get_weather', arguments: '{"location":"Rome"}' } }] },
+    { role: 'tool', tool_call_id: 'call_1', tool_name: 'get_weather', content: 'Sunny, 20°C' },
+  ];
+  const openai = buildChatPayload({ kind: 'openai' }, { model: 'vision-model', messages, settings: { maxTokens: 128 }, stream: true, tools: schema });
+  assert.deepEqual(openai.tools, schema);
+  assert.deepEqual(openai.messages[1], {
+    role: 'user',
+    content: [
+      { type: 'text', text: 'What is in this picture?' },
+      { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+    ],
+  });
+  assert.equal(openai.messages[2].content, null);
+  assert.equal(openai.messages[2].tool_calls[0].id, 'call_1');
+  assert.equal(openai.messages[2].tool_calls[0].function.name, 'get_weather');
+  assert.equal(openai.messages[2].tool_calls[0].function.arguments, '{"location":"Rome"}');
+  assert.deepEqual(openai.messages[3], { role: 'tool', tool_call_id: 'call_1', content: 'Sunny, 20°C' });
+
+  const ollama = buildChatPayload({ kind: 'ollama' }, { model: 'llava', messages, settings: { maxTokens: 128, numCtx: 4096 }, stream: true, tools: schema });
+  assert.deepEqual(ollama.tools, schema);
+  assert.deepEqual(ollama.messages[1], { role: 'user', content: 'What is in this picture?', images: ['AAAA'] });
+  assert.deepEqual(ollama.messages[2].tool_calls[0], { function: { name: 'get_weather', arguments: { location: 'Rome' } } });
+  assert.deepEqual(ollama.messages[3], { role: 'tool', content: 'Sunny, 20°C', tool_name: 'get_weather' });
+});
+
+test('extractNonStreamResult normalizes OpenAI and Ollama tool calls', () => {
+  const openai = extractNonStreamResult('openai', {
+    choices: [
+      {
+        finish_reason: 'tool_calls',
+        message: {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'get_weather', arguments: '{"location":"Rome"}' } }],
+        },
+      },
+    ],
+  });
+  assert.equal(openai.content, '');
+  assert.equal(openai.finishReason, 'tool_calls');
+  assert.deepEqual(openai.toolCalls, [{ id: 'call_1', name: 'get_weather', arguments: '{"location":"Rome"}' }]);
+
+  const ollama = extractNonStreamResult('ollama', {
+    message: { role: 'assistant', content: '', tool_calls: [{ function: { name: 'web_search', arguments: { query: 'roman roads' } } }] },
+    done: true,
+  });
+  assert.equal(ollama.toolCalls.length, 1);
+  assert.equal(ollama.toolCalls[0].name, 'web_search');
+  assert.equal(ollama.toolCalls[0].arguments, '{"query":"roman roads"}');
+  assert.ok(ollama.toolCalls[0].id);
+});
+
+test('readChatStream assembles streaming tool calls for OpenAI SSE and Ollama NDJSON', async () => {
+  const sseChunks = [
+    sseChunk({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_weather_1', type: 'function', function: { name: 'get_weather', arguments: '{"loc' } }] }, finish_reason: null }] }),
+    sseChunk({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: 'ation":"Rome"}' } }] }, finish_reason: null }] }),
+    sseChunk({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 } }),
+    sseChunk('[DONE]'),
+  ];
+  const openai = await readChatStream(makeStreamResponse(sseChunks), 'openai');
+  assert.equal(openai.content, '');
+  assert.equal(openai.finishReason, 'tool_calls');
+  assert.deepEqual(openai.toolCalls, [{ id: 'call_weather_1', name: 'get_weather', arguments: '{"location":"Rome"}' }]);
+
+  const ndjson = `${JSON.stringify({ model: 'llama', message: { role: 'assistant', content: '', tool_calls: [{ function: { name: 'generate_image', arguments: { prompt: 'fox', aspect: 'square' } } }] }, done: false })}\n${JSON.stringify({ model: 'llama', message: { role: 'assistant', content: '' }, done: true, done_reason: 'stop', prompt_eval_count: 4, eval_count: 2 })}\n`;
+  const ollama = await readChatStream(makeStreamResponse([ndjson]), 'ollama');
+  assert.equal(ollama.toolCalls.length, 1);
+  assert.equal(ollama.toolCalls[0].name, 'generate_image');
+  assert.equal(ollama.toolCalls[0].arguments, '{"prompt":"fox","aspect":"square"}');
+  assert.equal(ollama.finishReason, 'stop');
+});
+
+test('demo endpoint acts as an agent when tools are provided', async () => {
+  const endpoint = createDemoEndpoint();
+  const tools = getToolSchemas({});
+  const messages = [{ role: 'user', content: "What's the weather in Rome?" }];
+  const first = await performChatRequest(
+    endpoint,
+    { model: 'atlas-8b', messages, settings: { ...DEFAULT_SETTINGS }, stream: true, tools },
+    { demoChunkDelayMs: 0 },
+  );
+  const toolRound = await readChatStream(first.response, 'openai');
+  assert.equal(toolRound.content, '');
+  assert.equal(toolRound.toolCalls.length, 1);
+  assert.equal(toolRound.toolCalls[0].name, 'get_weather');
+  assert.deepEqual(JSON.parse(toolRound.toolCalls[0].arguments), { location: 'Rome' });
+  assert.equal(toolRound.finishReason, 'tool_calls');
+
+  const followUpMessages = [
+    ...messages,
+    { role: 'assistant', content: '', tool_calls: [{ id: toolRound.toolCalls[0].id, type: 'function', function: { name: 'get_weather', arguments: toolRound.toolCalls[0].arguments } }] },
+    { role: 'tool', tool_call_id: toolRound.toolCalls[0].id, tool_name: 'get_weather', content: 'Weather for Rome: 20°C and sunny.' },
+  ];
+  const second = await performChatRequest(
+    endpoint,
+    { model: 'atlas-8b', messages: followUpMessages, settings: { ...DEFAULT_SETTINGS }, stream: false, tools },
+    { demoChunkDelayMs: 0 },
+  );
+  const payload = await readResponseJson(second.response, { cleanup: second.cleanup });
+  const final = extractNonStreamResult('openai', payload, endpoint);
+  assert.equal(final.toolCalls.length, 0);
+  assert.match(final.content, /Weather for Rome: 20°C and sunny\./);
+  assert.match(final.content, /Demo agent note/);
+
+  const imageFirst = await performChatRequest(
+    endpoint,
+    { model: 'atlas-8b', messages: [{ role: 'user', content: 'Generate a wide landscape image of a Roman temple at sunset' }], settings: { ...DEFAULT_SETTINGS }, stream: false, tools },
+    { demoChunkDelayMs: 0 },
+  );
+  const imagePayload = await readResponseJson(imageFirst.response, { cleanup: imageFirst.cleanup });
+  const imageCall = extractNonStreamResult('openai', imagePayload, endpoint);
+  assert.equal(imageCall.toolCalls[0].name, 'generate_image');
+  const imageArgs = JSON.parse(imageCall.toolCalls[0].arguments);
+  assert.match(imageArgs.prompt, /Roman temple/i);
+  assert.equal(imageArgs.aspect, 'landscape');
+
+  const plain = buildDemoReply({ model: 'atlas-8b', messages: [{ role: 'user', content: 'Hello' }] });
+  assert.equal(plain.toolCalls.length, 0);
+  assert.match(plain.content, /Salve/);
+});
+
+test('storage preserves safe image attachments, tool traces and toolsEnabled settings', () => {
+  const settings = normalizeSettings({});
+  assert.equal(settings.toolsEnabled, true);
+  assert.equal(normalizeSettings({ toolsEnabled: false }).toolsEnabled, false);
+
+  const chat = normalizeChat({
+    id: 'chat_media',
+    title: 'Media chat',
+    settings: { toolsEnabled: false },
+    messages: [
+      {
+        id: 'u1',
+        role: 'user',
+        content: 'Look at this',
+        images: [
+          { id: 'img1', name: 'photo.png', dataUrl: 'data:image/png;base64,AAAA', width: 100, height: 80 },
+          { id: 'img2', name: 'evil', dataUrl: 'data:text/html;base64,PHNjcmlwdD4=' },
+          { id: 'img3', name: 'remote', url: 'https://example.com/tracker.png' },
+        ],
+      },
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: 'Generated image',
+        status: 'complete',
+        images: [
+          { id: 'g1', url: 'https://cdn.example.com/generated.png', prompt: 'fox', provider: 'Image API', model: 'img-model' },
+          { id: 'g2', url: 'javascript:alert(1)' },
+        ],
+        tools: [
+          { id: 't1', name: 'generate_image', args: { prompt: 'fox' }, status: 'done', ok: true, summary: 'Generated', durationMs: 50, round: 1, imageId: 'g1' },
+          { id: 't2', name: 'web_search', status: 'weird' },
+        ],
+      },
+    ],
+  });
+  assert.equal(chat.settings.toolsEnabled, false);
+  assert.equal(chat.messages[0].images.length, 1);
+  assert.equal(chat.messages[0].images[0].dataUrl, 'data:image/png;base64,AAAA');
+  assert.equal(chat.messages[1].images.length, 1);
+  assert.equal(chat.messages[1].images[0].url, 'https://cdn.example.com/generated.png');
+  assert.equal(chat.messages[1].tools.length, 2);
+  assert.equal(chat.messages[1].tools[0].status, 'done');
+  assert.equal(chat.messages[1].tools[1].status, 'done');
+
+  const orphan = normalizeChat({
+    id: 'chat_orphan_tools',
+    title: 'Orphan',
+    messages: [
+      { id: 'u1', role: 'user', content: 'Weather?' },
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: '',
+        status: 'streaming',
+        tools: [{ id: 't1', name: 'get_weather', args: { location: 'Rome' }, status: 'running', ok: false, summary: 'Running…' }],
+      },
+    ],
+  });
+  assert.equal(orphan.messages[1].status, 'error');
+  assert.equal(orphan.messages[1].tools[0].status, 'error');
+  assert.match(orphan.messages[1].tools[0].summary, /Interrupted/);
+
+  const markdown = chatToMarkdown(chat);
+  assert.match(markdown, /tools off/);
+  assert.match(markdown, /Attached image: photo\.png/);
+  assert.match(markdown, /!\[fox\]\(https:\/\/cdn\.example\.com\/generated\.png\)/);
+  assert.match(markdown, /`generate_image`/);
+  const parsed = parseChatMarkdown(markdown, { filename: 'media.md' });
+  assert.equal(parsed.settings.toolsEnabled, false);
+});

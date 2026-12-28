@@ -9,7 +9,7 @@
  * reporting on failure, and a requestAnimationFrame token batcher.
  */
 
-import { normalizeUsage } from './providers.js';
+import { normalizeToolCalls, normalizeUsage } from './providers.js';
 
 export class StreamError extends Error {
   constructor(message, code = 'STREAM_ERROR', { detail = '', cause = null, partial = null, status = null } = {}) {
@@ -238,6 +238,8 @@ export async function readChatStream(response, protocol, handlers = {}) {
   let finishReason = null;
   let usage = null;
   let model = null;
+  let ollamaToolCalls = [];
+  const streamingToolCalls = new Map();
   let idleTimer = null;
   let idleTimedOut = false;
   let sawDoneMarker = false;
@@ -281,6 +283,17 @@ export async function readChatStream(response, protocol, handlers = {}) {
     const text = contentToText(message.content ?? parsed.response ?? '');
     if (thinking) emitReasoning(thinking);
     if (text) emitContent(text);
+    const rawToolCalls = Array.isArray(message.tool_calls)
+      ? message.tool_calls
+      : Array.isArray(parsed.tool_calls)
+        ? parsed.tool_calls
+        : [];
+    for (const rawCall of rawToolCalls) {
+      const normalized = normalizeToolCalls([rawCall])[0];
+      if (!normalized) continue;
+      normalized.id = rawCall?.id || `call_ollama_${ollamaToolCalls.length + 1}`;
+      ollamaToolCalls.push(normalized);
+    }
     if (parsed.done === true) {
       finishReason = parsed.done_reason ? String(parsed.done_reason) : finishReason || 'stop';
       const normalized = normalizeUsage({
@@ -347,6 +360,45 @@ export async function readChatStream(response, protocol, handlers = {}) {
     const contentText = contentToText(delta.content ?? choice.text ?? '');
     if (reasoningText) emitReasoning(reasoningText);
     if (contentText) emitContent(contentText);
+
+    const rawToolCalls = Array.isArray(delta.tool_calls)
+      ? delta.tool_calls
+      : Array.isArray(choice.tool_calls)
+        ? choice.tool_calls
+        : [];
+    for (const partial of rawToolCalls) {
+      if (!partial || typeof partial !== 'object') continue;
+      const index = Number.isInteger(partial.index) ? partial.index : streamingToolCalls.size;
+      let accumulator = streamingToolCalls.get(index);
+      if (!accumulator) {
+        accumulator = { id: '', name: '', arguments: '' };
+        streamingToolCalls.set(index, accumulator);
+      }
+      if (partial.id) accumulator.id = String(partial.id);
+      const fn = partial.function && typeof partial.function === 'object' ? partial.function : partial;
+      if (typeof fn.name === 'string' && fn.name) accumulator.name += fn.name;
+      const argsPart = fn.arguments;
+      if (typeof argsPart === 'string') accumulator.arguments += argsPart;
+      else if (argsPart && typeof argsPart === 'object') {
+        try {
+          accumulator.arguments += JSON.stringify(argsPart);
+        } catch {
+          /* ignore malformed argument fragment */
+        }
+      }
+    }
+    // Legacy OpenAI function_call deltas
+    if (delta.function_call && typeof delta.function_call === 'object') {
+      const index = 0;
+      let accumulator = streamingToolCalls.get(index);
+      if (!accumulator) {
+        accumulator = { id: '', name: '', arguments: '' };
+        streamingToolCalls.set(index, accumulator);
+      }
+      if (typeof delta.function_call.name === 'string') accumulator.name += delta.function_call.name;
+      if (typeof delta.function_call.arguments === 'string') accumulator.arguments += delta.function_call.arguments;
+    }
+
     if (choice.finish_reason != null && choice.finish_reason !== '') {
       finishReason = String(choice.finish_reason);
     }
@@ -476,10 +528,24 @@ export async function readChatStream(response, protocol, handlers = {}) {
     }
   }
 
+  const finalizedToolCalls = [];
+  if (protocol === 'openai' && streamingToolCalls.size > 0) {
+    const ordered = [...streamingToolCalls.entries()].sort((a, b) => a[0] - b[0]);
+    for (const [, accumulator] of ordered) {
+      if (!accumulator.name) continue;
+      finalizedToolCalls.push({
+        id: accumulator.id || `call_${finalizedToolCalls.length + 1}`,
+        name: accumulator.name,
+        arguments: accumulator.arguments || '{}',
+      });
+    }
+  }
+  const toolCalls = protocol === 'ollama' ? ollamaToolCalls : finalizedToolCalls;
   const result = {
     content,
     reasoning,
-    finishReason: finishReason || 'stop',
+    toolCalls,
+    finishReason: finishReason || (toolCalls.length ? 'tool_calls' : 'stop'),
     usage,
     model,
   };

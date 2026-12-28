@@ -2,7 +2,7 @@
 
 **A zero-build, local-first, multi-endpoint AI chat client** — inspired by Open WebUI, written in pure HTML5, CSS3, and vanilla JavaScript (ES modules). No npm build step, no bundler, no backend server, and no runtime dependencies.
 
-RomanChat talks directly from your browser to **Ollama**, **OpenAI-compatible providers** (OpenRouter, DeepInfra, OpenAI, vLLM, LiteLLM, LM Studio, custom gateways), or its built-in **offline demo endpoint**. Chats, presets, folders, and endpoint configs live in your browser (IndexedDB with localStorage/memory fallbacks).
+RomanChat talks directly from your browser to **Ollama**, **OpenAI-compatible providers** (OpenRouter, DeepInfra, OpenAI, vLLM, LiteLLM, LM Studio, custom gateways), or its built-in **offline demo endpoint**. It supports native tool calling (weather, web search, page reading, image generation), image attachments for vision models, and image generation. Chats, presets, folders, and endpoint configs live in your browser (IndexedDB with localStorage/memory fallbacks).
 
 ---
 
@@ -35,6 +35,12 @@ The demo endpoint exposes three models:
 - `codex-mini` — code-oriented demo replies
 
 It streams real **OpenAI-style SSE** chunks (`data: {...}` + `[DONE]`) through the same parser used for live providers, so you can exercise streaming, stop/partial output, telemetry, copy/wrap code blocks, reasoning details, edit-and-branch, regenerate, presets, folders, and export/import with no server running.
+
+The demo endpoint also acts as a tiny **tool-using agent**: when tools are enabled, it can request `get_weather`, `web_search`, `fetch_url`, or `generate_image` itself, then summarize the real tool result on the follow-up round. Try the welcome suggestions:
+- **Check today’s weather** → calls Open-Meteo for live conditions and a 3-day forecast.
+- **Generate an image** → generates a local procedural SVG illustration with no network request.
+- **Search the web** → queries DuckDuckGo Instant Answer + Wikipedia.
+- **Share an image** → attach, paste, or drop an image into the composer; the demo acknowledges it (connect a vision-capable model to analyze actual pixels).
 
 You can add the demo again later via **Controls → Endpoints → Add → Offline demo (mock)**, or use **Use offline demo** on the welcome screen if no endpoints are enabled.
 
@@ -75,9 +81,20 @@ How telemetry is calculated:
 - **Tokens/sec** — uses provider usage (`completion_tokens` / `eval_count`) when available; otherwise estimates `ceil(chars / 4)` and marks the value with `~`. Streaming speed uses the generation window (total minus TTFT); non-streaming uses total latency.
 - **Total latency** — from request start to completion, stop, or error.
 
+### Tools, browsing, images & vision
+
+- **Tools tab** in the control room: enable/disable tools per chat, toggle individual tools, configure search/page-reader/image providers, and use a quick image generator that works without model tool support.
+- **Native tool calling** for OpenAI-compatible (`tools` + `tool_calls` in streaming SSE and non-streaming JSON) and Ollama (`tools` + `message.tool_calls` in NDJSON/JSON). RomanChat runs an agent loop (up to 6 rounds), executes requested tools in the browser, shows a live **Tools used** trace on the assistant turn, sends results back to the model, and stops runaway loops. If a provider rejects tool definitions with a 400/422, RomanChat retries once without tools.
+- **Weather (`get_weather`)** — Open-Meteo geocoding + current conditions + 3-day forecast. No API key; metric or imperial.
+- **Web search (`web_search`)** — built-in DuckDuckGo Instant Answer + Wikipedia search, or point it at a SearXNG instance (`/search?format=json`). No API key for the built-in providers.
+- **Read web pages (`fetch_url`)** — fetches a public `http(s)` URL and extracts readable text. Tries direct browser fetch first; if CORS or the site blocks it, falls back to a configurable reader prefix (default `https://r.jina.ai/`, or leave empty for direct-only). Localhost, private-network, link-local, and credentialed URLs are blocked.
+- **Image generation (`generate_image`)** — uses the built-in procedural **local SVG illustrator** (works offline, no key) or calls an OpenAI-compatible `POST /images/generations` endpoint configured in Tools (for example DALL·E / gpt-image-1 / FLUX-style models). Generated images appear in the chat, open in a lightbox, and can be downloaded.
+- **Share images with vision models** — attach up to 4 images per message via the paperclip button, clipboard paste, or drag-and-drop (PNG, JPEG, WebP, GIF; max 10 MB each). Large raster images are downscaled client-side to 1600 px and recompressed to keep storage reasonable. Images are sent as OpenAI `image_url` content parts or Ollama `images` base64 arrays, and included in conversation history for follow-up questions. Click any attachment or generated image to open the lightbox.
+- **Privacy notes:** tool requests go directly from the browser to Open-Meteo, DuckDuckGo, Wikipedia, your SearXNG instance, your reader proxy, or your image endpoint. Tool results are sent to the selected model as tool output. A reader proxy sees the URLs you ask it to fetch; leave it empty if you do not want that fallback.
+
 ### Rendering & Markdown
 
-- **XSS-safe Markdown renderer**: untrusted model text is escaped before formatting. Raw HTML is shown as text, unsafe link schemes (`javascript:`, `data:`, `vbscript:`, …) are blocked, remote images are not auto-loaded, and only fixed tags emitted by the renderer can appear.
+- **XSS-safe Markdown renderer**: untrusted model text is escaped before formatting. Raw HTML is shown as text, unsafe link schemes (`javascript:`, `data:`, `vbscript:`, …) are blocked, remote images inside Markdown are not auto-loaded, and only fixed tags emitted by the renderer can appear. User attachments and explicitly generated images are rendered through validated, trusted UI elements instead of Markdown.
 - Headings, paragraphs, bold/italic/strikethrough, inline code, links, autolinks, blockquotes, ordered/unordered/nested lists, task lists, tables, horizontal rules.
 - **Fenced code blocks** with a language label, **Copy** button, and **Wrap** toggle. Code is never executed.
 - **Collapsible reasoning/thinking blocks**: provider-emitted `reasoning_content`, `reasoning`, or Ollama `thinking` fields render in `<details>`; inline ` thinking…</think>` / `<thinking>…</thinking>` tags in content are extracted into `<details>` too (code fences are left untouched). Reasoning is expanded while streaming and collapses when finished.
@@ -85,8 +102,8 @@ How telemetry is calculated:
 ### Persistence, import & export
 
 - IndexedDB is the primary store for chats, presets, and endpoint configs, with automatic fallback to `localStorage`, then an in-memory store (shown in the sidebar footer).
-- **Export workspace JSON** (sidebar → Export): chats, presets, endpoints, folders. API keys and sensitive default headers (`Authorization`, `x-api-key`, tokens, cookies, …) are never included; benign routing headers such as `HTTP-Referer` and `X-Title` are kept.
-- **Export a chat as Markdown** or **JSON** from the chat actions menu.
+- **Export workspace JSON** (sidebar → Export): chats, presets, endpoints, folders, including attached/generated image data. API keys and sensitive default headers (`Authorization`, `x-api-key`, tokens, cookies, …) are never included; benign routing headers such as `HTTP-Referer` and `X-Title` are kept.
+- **Export a chat as Markdown** or **JSON** from the chat actions menu. Markdown export notes attached/generated images and links remote generated image URLs, but omits embedded image data; JSON keeps the full images.
 - **Import** (sidebar → Import):
   - Workspace or chat **JSON** merges with existing data; ID collisions get fresh IDs; API keys in the file are ignored and imported endpoints start without keys.
   - **Markdown** transcripts using `## You` / `## User` and `## Assistant` headings (including RomanChat's own Markdown export, with settings, folder, and thinking blocks).
@@ -281,12 +298,13 @@ RomanChat/
 ├── styles.css          # Design tokens, dark/light themes, responsive layout, components, Markdown
 ├── favicon.svg
 ├── package.json        # Only sets "type": "module" + test/start scripts; no dependencies or build
-├── smoke-test.mjs      # Node built-in test runner suite (41 tests, zero dependencies)
+├── smoke-test.mjs      # Node built-in test runner suite (54 tests, zero dependencies)
 └── src/
-    ├── app.js          # UI state, controller, IndexedDB persistence, endpoint manager, shortcuts
-    ├── providers.js    # Endpoint registry, URL/header builders, probes, request adapters, demo transport, diagnostics
-    ├── stream.js       # Unified ReadableStream reader: Ollama NDJSON + OpenAI SSE, cancellation, timeouts, rAF token batching
+    ├── app.js          # UI state, controller, agent tool loop, attachments, image jobs, shortcuts
+    ├── providers.js    # Endpoint registry, URL/header builders, probes, request adapters, demo agent, diagnostics
+    ├── stream.js       # Unified ReadableStream reader: Ollama NDJSON + OpenAI SSE, tool-call assembly, rAF batching
     ├── render.js       # XSS-safe Markdown renderer, code blocks, reasoning/thinking details
+    ├── tools.js        # Browser-side tools: weather, search, page reader, local illustrator, provider image generation
     └── storage.js      # IndexedDB + localStorage/memory fallbacks, JSON export/import, Markdown export/import
 ```
 
@@ -295,14 +313,18 @@ RomanChat/
 - **`providers.js`**
   - Endpoint templates, `normalizeBaseUrl`, `parseHeadersInput`, `buildApiUrl`, `buildHeaders`.
   - `normalizeOllamaModels`, `normalizeOpenAIModels`, `normalizeModels`, `fetchModels`, `probeEndpoint`.
-  - `buildChatPayload`, `performChatRequest`, `readResponseJson`, `extractNonStreamResult`, `normalizeUsage`.
+  - `buildChatPayload`, `performChatRequest`, `readResponseJson`, `extractNonStreamResult`, `normalizeUsage`, `normalizeToolCalls`.
+  - Multimodal payloads: OpenAI `image_url` content parts + `tool_calls`/`tool` messages; Ollama base64 `images` + object-argument `tool_calls` + `tool_name` results.
   - `classifyHttpError`, `diagnoseError`, `ProviderError`.
-  - Offline demo transport: `createDemoEndpoint`, `createDemoModels`, `buildDemoReply`; streams OpenAI-style SSE through the real parser.
+  - Offline demo transport: `createDemoEndpoint`, `createDemoModels`, `buildDemoReply`; streams OpenAI-style SSE (including tool-call deltas) through the real parser and acts as a small tool-calling agent when tools are supplied.
 - **`stream.js`**
   - `createSSEParser`: incremental SSE parser (comments, CRLF, multi-line data, event names).
-  - `readChatStream`: unified reader for `ollama` NDJSON and `openai` SSE. Supports `AbortSignal`, idle timeout, partial-output reporting on errors, reasoning deltas, usage/finish reason capture.
+  - `readChatStream`: unified reader for `ollama` NDJSON and `openai` SSE. Supports `AbortSignal`, idle timeout, partial-output reporting on errors, reasoning deltas, usage/finish reason capture, and streaming tool-call assembly (`delta.tool_calls` / `message.tool_calls`).
   - `createTokenBatcher`: batches token callbacks to one flush per `requestAnimationFrame` (with a `setTimeout` fallback outside browsers).
   - `StreamError`: carries `code`, `detail`, and `partial` content.
+- **`tools.js`**
+  - `getToolSchemas`, `normalizeToolSettings`, `executeTool`.
+  - `getWeather` (Open-Meteo), `webSearch` (DuckDuckGo + Wikipedia / SearXNG), `fetchUrl` (direct + reader proxy fallback, private-host blocking, HTML-to-text), `generateLocalIllustration` (deterministic procedural SVG), `generateImage` (OpenAI-compatible `/images/generations`).
 - **`render.js`**
   - `escapeHtml`, `sanitizeUrl`, `extractThinking`, `renderMarkdown`, `renderReasoning`.
   - Markdown is parsed by a small scanner/tokenizer rather than by injecting pre-escaped HTML through permissive regexes. Only fixed tags emitted by the renderer appear in output.
@@ -314,16 +336,20 @@ RomanChat/
 - **`app.js`**
   - Entry module loaded by `<script type="module" src="./src/app.js">`.
   - Streaming pipeline: `performChatRequest` → `readChatStream` → rAF batchers → DOM updates; finalization computes telemetry, saves the chat, and refreshes only the affected message.
+  - Agent loop: up to 6 tool rounds per assistant turn, live tool trace updates, aggregated usage across rounds, automatic retry without tools when a provider rejects tool definitions, and partial-output preservation on stop/error.
+  - Image pipeline: client-side image downscaling/compression, validated attachment storage, OpenAI/Ollama multimodal message building, image lightbox/download, quick image generator, and provider/local image tool results.
   - Modal system with focus trap, Escape/backdrop close, busy state, and focus restore.
 
 ### Security posture
 
-- `index.html` includes a restrictive CSP meta tag: `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src http: https:; …`. No inline scripts, inline styles, or inline event handlers are used.
-- All model/user/imported text rendered into HTML goes through `escapeHtml` or fixed renderer output. Imported chat titles, folder names, endpoint names, model IDs, preset names, diagnostics, and telemetry labels are escaped.
+- `index.html` includes a restrictive CSP meta tag: `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https:; font-src 'self'; connect-src http: https:; …`. No inline scripts, inline styles, or inline event handlers are used.
+- All model/user/imported text rendered into HTML goes through `escapeHtml` or fixed renderer output. Imported chat titles, folder names, endpoint names, model IDs, preset names, diagnostics, telemetry labels, and tool summaries are escaped.
 - Links open with `target="_blank" rel="noopener noreferrer nofollow"`; only `http:`, `https:`, and `mailto:` are permitted.
-- Images in Markdown are rendered as links (`[image: alt]`), never fetched automatically.
+- Images in Markdown are rendered as links (`[image: alt]`), never fetched automatically. User attachments are accepted only as validated `data:image/(png|jpeg|webp|gif);base64,…` URLs; generated images may also use HTTPS URLs from the configured image endpoint. Both are rendered through trusted image elements with escaped attributes, never injected HTML.
+- `fetch_url` blocks localhost, private-network, link-local, Tailscale/CGNAT, `.local`, and credentialed URLs to avoid model-driven probing of local services; it is not a substitute for network-level isolation.
+- Tool results are untrusted text: they are sent back to the model and displayed escaped. Models can be influenced by prompt injection from fetched pages; review tool actions and use a reader proxy/image endpoint you trust.
 - Code blocks are rendered as escaped text with copy/wrap controls; nothing is executed.
-- No analytics, telemetry, external fonts, CDNs, or third-party scripts. The only network requests are the endpoint calls you configure (the demo endpoint makes none).
+- No analytics, telemetry, external fonts, CDNs, or third-party scripts. Network requests happen only for endpoints, tools, and image services you configure (plus the demo endpoint’s optional weather/search calls when you ask for them).
 
 ---
 
@@ -336,23 +362,26 @@ node --test smoke-test.mjs
 # or: npm test
 ```
 
-The 41 tests cover:
+The 54 tests cover:
 
 - **HTML escaping & Markdown/XSS safety**: script/img/svg/iframe injection, unsafe link schemes, escaped code fences, safe links/autolinks, formatting, tables, lists, task lists, thinking tags vs. code fences, malformed input.
-- **SSE parsing**: chunk splits, CRLF, comments, multi-line data, reasoning/content deltas, usage, `[DONE]`, EOF without `[DONE]`, provider error events, malformed SSE, mid-stream network failure, `AbortController` cancellation, idle-stream timeout, partial-output preservation.
-- **NDJSON (Ollama) parsing**: split lines, CRLF, thinking + content, final line without newline, usage mapping, error objects, malformed lines.
+- **SSE parsing**: chunk splits, CRLF, comments, multi-line data, reasoning/content deltas, streaming tool-call assembly, usage, `[DONE]`, EOF without `[DONE]`, provider error events, malformed SSE, mid-stream network failure, `AbortController` cancellation, idle-stream timeout, partial-output preservation.
+- **NDJSON (Ollama) parsing**: split lines, CRLF, thinking + content, streaming tool calls, final line without newline, usage mapping, error objects, malformed lines.
 - **Token batching**: one flush per animation frame, immediate flush, cancel.
-- **Provider normalization & adapters**: Ollama `/api/tags`, OpenAI `/v1/models`, dedupe, URL rules for Ollama/OpenAI/OpenRouter/DeepInfra/custom/demo, invalid URL rejection, headers JSON validation, request payload mapping, usage normalization, non-streaming extraction, HTTP/CORS/timeout diagnostics, fetch URL/header/body construction, 401 classification, timeout handling, model fetching and probing, demo SSE + JSON transports.
-- **Storage & portability**: settings/preset/chat normalization, orphaned stream recovery, JSON export secret stripping, JSON import secret ignoring, Markdown export/import round-trip, IndexedDB/localStorage/memory fallback CRUD.
+- **Provider normalization & adapters**: Ollama `/api/tags`, OpenAI `/v1/models`, dedupe, URL rules for Ollama/OpenAI/OpenRouter/DeepInfra/custom/demo, invalid URL rejection, headers JSON validation, request payload mapping, multimodal image parts and tool-call/tool-result formatting for OpenAI and Ollama, tool-call extraction, usage normalization, non-streaming extraction, HTTP/CORS/timeout diagnostics, fetch URL/header/body construction, 401 classification, timeout handling, model fetching and probing, demo SSE + JSON transports, demo agent tool-call round-trips.
+- **Tools & image generation**: tool schemas/settings normalization, private URL blocking, HTML-to-text extraction, Open-Meteo weather formatting, DuckDuckGo + Wikipedia and SearXNG search/fallback, direct page fetch + reader-proxy fallback, deterministic local SVG illustration generation, OpenAI-compatible `/images/generations` success/error handling, unknown tool handling.
+- **Storage & portability**: settings/preset/chat normalization, image attachment/tool-trace normalization and unsafe data rejection, orphaned stream/tool recovery, JSON export secret stripping, JSON import secret ignoring, Markdown export/import round-trip, IndexedDB/localStorage/memory fallback CRUD.
 
 ### Manual smoke test (offline)
 
 1. `python3 -m http.server 8000`
 2. Open `http://localhost:8000`.
-3. Click a welcome suggestion (for example **Compare two approaches**). The demo streams a reply; watch the telemetry strip update, then try **Copy**, **Wrap**, **Stop**, and **Regenerate**.
-4. Open **Controls → Models**, choose `atlas-thinking`, and send a message. The **Thinking** block streams open, then collapses when done.
-5. Open **Controls → Endpoints**, edit or add an endpoint, toggle it, reorder it, test it, and inspect the Security & CORS notes.
-6. Try **Edit & branch**, folder creation, pin/archive, presets, export, and import.
+3. Click **Generate an image** (works offline via the local SVG illustrator) and open the result in the lightbox. Then try **Check today’s weather** or **Search the web** (requires internet) to watch the demo agent call live tools.
+4. Attach an image with the paperclip, clipboard paste, or drag-and-drop and send it; the demo acknowledges the attachment. Connect a vision model to analyze the pixels.
+5. Open **Controls → Tools** to toggle tools, configure SearXNG / reader proxy / image endpoint + model, or use the quick image generator.
+6. Open **Controls → Models**, choose `atlas-thinking`, and send a message. The **Thinking** block streams open, then collapses when done.
+7. Open **Controls → Endpoints**, edit or add an endpoint, toggle it, reorder it, test it, and inspect the Security & CORS notes.
+8. Try **Edit & branch**, folder creation, pin/archive, presets, export, and import.
 
 ---
 
@@ -360,7 +389,9 @@ The 41 tests cover:
 
 - Modern evergreen browsers with ES modules, `ReadableStream`, `AbortController`, IndexedDB, `<details>`, and `inert` (Chrome/Edge, Firefox, Safari 15.5+). The UI is responsive down to small phone widths.
 - RomanChat is a **single-user, browser-local** client. There are no accounts, server-side sync, or multi-device sync; use JSON export/import to move data.
-- Chat completions only — no tool/function calling, image generation, embeddings, voice, or file attachments.
+- Tools require a model/endpoint that supports tool calling. If a provider rejects tool definitions with a 400/422, RomanChat retries once without tools; you can also turn tools off in the Tools tab. Weather, built-in search, and local illustration work without any extra key; image generation through a provider requires an OpenAI-compatible `/images/generations` endpoint and model.
+- Vision (image understanding) requires a multimodal model and endpoint. The offline demo only acknowledges attachments; it cannot inspect pixels.
+- Attachments: up to 4 images per message, PNG/JPEG/WebP/GIF, max 10 MB each before client-side downscaling/compression. HEIC and other formats are not decoded by the browser input filter. JSON exports include embedded image data and can be large; Markdown exports omit embedded image data.
 - API keys saved on-device and direct remote calls carry browser-side exposure; use session-only keys or a reverse proxy with server-side key injection.
 - `num_ctx` is sent only to Ollama endpoints; OpenAI-compatible APIs ignore it. Some reasoning models require non-standard parameter names; a gateway can translate them.
 - Markdown import expects role headings (`## You`/`## User` and `## Assistant`). Markdown files without those headings are rejected with a helpful error.

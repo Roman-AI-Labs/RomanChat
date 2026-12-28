@@ -2795,8 +2795,8 @@ button.nav-section-head:hover {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 1px;
-  padding: 0 12px;
+  gap: 0;
+  padding: 0 7px;
   border-bottom: 1px solid var(--border);
   overflow-x: auto;
   scrollbar-width: none;
@@ -2809,14 +2809,14 @@ button.nav-section-head:hover {
 .drawer-tab {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 10px 9px 9px;
+  gap: 4px;
+  padding: 10px 7px 9px;
   margin-bottom: -1px;
   border: 0;
   border-bottom: 2px solid transparent;
   background: transparent;
   color: var(--text-muted);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
   transition:
@@ -2842,9 +2842,9 @@ button.nav-section-head:hover {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 18px;
-  height: 17px;
-  padding: 0 5px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
   border-radius: 99px;
   background: var(--surface-2);
   border: 1px solid var(--border);
@@ -4295,6 +4295,524 @@ button.nav-section-head:hover {
 .noscript-card p {
   color: var(--text-muted);
   max-width: 420px;
+}
+
+/* --------------------------------------------------------------------------
+   Images, attachments, tool traces & tools panel
+   -------------------------------------------------------------------------- */
+
+.composer-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  flex: none;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  transition:
+    background var(--fast) var(--ease),
+    color var(--fast) var(--ease),
+    border-color var(--fast) var(--ease);
+}
+
+.composer-tool-btn:hover {
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.composer-tool-btn .icon {
+  width: 17px;
+  height: 17px;
+}
+
+.composer.is-dragover {
+  border-color: var(--accent);
+  box-shadow:
+    0 0 0 4px var(--accent-soft),
+    var(--shadow-md);
+}
+
+.composer-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 2px 2px 4px 0;
+}
+
+.attachment-chip {
+  position: relative;
+  width: 68px;
+  height: 68px;
+  border-radius: 11px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  overflow: visible;
+}
+
+.attachment-chip img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 10px;
+  display: block;
+}
+
+.attachment-chip-name {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 10px 5px 3px;
+  border-radius: 0 0 10px 10px;
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.72), transparent);
+  color: #fff;
+  font-size: 9px;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+.attachment-remove {
+  position: absolute;
+  top: -7px;
+  right: -7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
+  z-index: 2;
+}
+
+.attachment-remove:hover {
+  background: var(--red);
+  border-color: var(--red);
+  color: #1d0808;
+}
+
+.attachment-remove .icon {
+  width: 11px;
+  height: 11px;
+}
+
+.msg-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+  max-width: 100%;
+}
+
+.generated-images {
+  justify-content: flex-start;
+  margin-top: 4px;
+}
+
+.msg-image-btn {
+  display: block;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  overflow: hidden;
+  cursor: zoom-in;
+  max-width: 100%;
+  transition:
+    border-color var(--fast) var(--ease),
+    transform var(--fast) var(--ease),
+    box-shadow var(--fast) var(--ease);
+}
+
+.msg-image-btn:hover {
+  border-color: var(--accent-border);
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-md);
+}
+
+.msg-image-btn img {
+  display: block;
+  max-width: 260px;
+  max-height: 220px;
+  width: auto;
+  height: auto;
+  object-fit: cover;
+  background: var(--surface-2);
+}
+
+.message-user .msg-image-btn img {
+  max-width: 200px;
+  max-height: 180px;
+}
+
+.generated-images .msg-image-btn img {
+  max-width: min(100%, 560px);
+  max-height: 440px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+
+.generated-figure {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-width: 100%;
+}
+
+.generated-caption {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-faint);
+  overflow-wrap: anywhere;
+}
+
+.generated-caption strong {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.tool-trace {
+  margin: 0 0 10px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--blue);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.tool-trace > summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 11px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--text-muted);
+}
+
+.tool-trace > summary::-webkit-details-marker {
+  display: none;
+}
+
+.tool-trace > summary::before {
+  content: "";
+  width: 0;
+  height: 0;
+  border-left: 5px solid currentColor;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  flex: none;
+  transition: transform var(--fast) var(--ease);
+}
+
+.tool-trace[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+.tool-trace > summary:hover {
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+
+.tool-trace-icon .icon {
+  width: 14px;
+  height: 14px;
+  color: var(--blue);
+}
+
+.tool-trace-title {
+  color: var(--blue);
+}
+
+.tool-trace-hint {
+  margin-left: auto;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-faint);
+}
+
+.tool-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px 11px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-soft);
+}
+
+.tool-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding-top: 7px;
+}
+
+.tool-item + .tool-item {
+  border-top: 1px dashed var(--border);
+}
+
+.tool-item-status {
+  display: inline-flex;
+  margin-top: 1px;
+  color: var(--green);
+  flex: none;
+}
+
+.tool-item-status .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.tool-item.is-error .tool-item-status {
+  color: var(--red);
+}
+
+.tool-item.is-running .tool-item-status {
+  color: var(--yellow);
+}
+
+.tool-spinner {
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 2px solid var(--yellow-border);
+  border-top-color: var(--yellow);
+  animation: spin 0.8s linear infinite;
+}
+
+.tool-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tool-item-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+}
+
+.tool-item-head strong {
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--text-2);
+}
+
+.tool-item-args {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-faint);
+  overflow-wrap: anywhere;
+}
+
+.tool-item-time {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+.tool-item-summary {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.tool-item.is-error .tool-item-summary {
+  color: var(--red);
+}
+
+.tool-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.tool-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 9px 9px 10px;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  cursor: pointer;
+  transition:
+    border-color var(--fast) var(--ease),
+    background var(--fast) var(--ease);
+}
+
+.tool-toggle:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+}
+
+.tool-toggle > input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 2px 0 0;
+  flex: none;
+  accent-color: var(--accent);
+}
+
+.tool-toggle-icon {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  flex: none;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.tool-toggle-icon .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.tool-toggle-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.tool-toggle-body strong {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text-2);
+}
+
+.tool-toggle-body span {
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--text-faint);
+}
+
+.tool-nested-field {
+  margin-top: 4px;
+}
+
+.tool-subsection,
+.quick-image-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.quick-image-form {
+  gap: 6px;
+}
+
+.quick-image-row {
+  display: flex;
+  align-items: stretch;
+  gap: 5px;
+  margin-top: 3px;
+}
+
+.quick-image-row .input {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.quick-image-row .quick-image-aspect {
+  flex: 0 0 92px;
+  width: 92px;
+  padding-left: 8px;
+  padding-right: 24px;
+  font-size: 11.5px;
+}
+
+.quick-image-row .btn {
+  flex: none;
+}
+
+.tool-master-row {
+  background: var(--surface);
+}
+
+.lightbox-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  padding: 10px;
+  overflow: auto;
+}
+
+.lightbox-image {
+  display: block;
+  max-width: 100%;
+  max-height: 64vh;
+  width: auto;
+  height: auto;
+  border-radius: 8px;
+  object-fit: contain;
+}
+
+.lightbox-prompt {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .tool-settings-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .quick-image-row {
+    flex-wrap: wrap;
+  }
+
+  .quick-image-row .input {
+    flex: 1 1 100%;
+  }
+
+  .quick-image-row .quick-image-aspect {
+    flex: 1;
+    width: auto;
+  }
+
+  .msg-image-btn img {
+    max-width: 220px;
+    max-height: 190px;
+  }
 }
 
 /* --------------------------------------------------------------------------
