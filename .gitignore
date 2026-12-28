@@ -1,0 +1,10 @@
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Local logs and dependency folders (the app itself has no dependencies)
+*.log
+node_modules/

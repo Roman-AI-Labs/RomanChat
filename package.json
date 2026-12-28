@@ -1,0 +1,11 @@
+{
+  "name": "romanchat",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "RomanChat — zero-build, local-first multi-endpoint AI chat client (Ollama + OpenAI-compatible APIs).",
+  "scripts": {
+    "test": "node --test smoke-test.mjs",
+    "start": "python3 -m http.server 8000"
+  }
+}
